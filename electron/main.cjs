@@ -33,8 +33,38 @@ protocol.registerSchemesAsPrivileged([
 // El sonido puede empezar sin tener que hacer clic antes (en Chrome hace falta).
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
+// --- REGISTRO DE PROBLEMAS -----------------------------------------------------------
+// Si Stemzo no abre en un ordenador, aquí queda apuntado qué ha pasado:
+//   %APPDATA%\Stemzo\registro.txt   (se puede abrir con el Bloc de notas)
+const fsSync = require('node:fs');
+
+function apuntar(texto) {
+  try {
+    const archivo = path.join(app.getPath('userData'), 'registro.txt');
+    fsSync.mkdirSync(path.dirname(archivo), { recursive: true });
+    fsSync.appendFileSync(archivo, `[${new Date().toLocaleString('es-ES')}] ${texto}\n`);
+  } catch {
+    // si ni esto se puede, no hay más que hacer
+  }
+}
+
+process.on('uncaughtException', (err) => apuntar(`ERROR: ${err && err.stack ? err.stack : err}`));
+
+// --- TARJETA GRÁFICA QUE FALLA ---------------------------------------------------------
+// En algunos portátiles la parte gráfica de Electron se cuelga al arrancar y la
+// ventana nunca llega a salir. Si pasa una vez, apuntamos una marca y, desde
+// la siguiente, Stemzo dibuja sin la tarjeta gráfica (un poco más lento, pero abre).
+const MARCA_SIN_GPU = path.join(app.getPath('userData'), 'sin-tarjeta-grafica');
+if (fsSync.existsSync(MARCA_SIN_GPU)) {
+  app.disableHardwareAcceleration();
+  apuntar('Arranco SIN tarjeta gráfica (falló otra vez)');
+}
+
 // Solo UN Stemzo abierto a la vez: si lo abres otra vez, se enseña el que ya hay.
-if (!app.requestSingleInstanceLock()) app.quit();
+if (!app.requestSingleInstanceLock()) {
+  apuntar('Ya había un Stemzo abierto: le pido que se enseñe y yo me cierro');
+  app.quit();
+}
 
 /** Los permisos que la app necesita. Como es NUESTRA app, los damos sin preguntar. */
 const PERMISOS = new Set([
@@ -116,17 +146,46 @@ function abrirVentana() {
   // Al abrirse, directamente a PANTALLA COMPLETA (sin barra de Windows ni
   // barra de tareas). Para salir: la X de arriba a la derecha, o F11 para
   // volver a una ventana normal.
-  ventana.once('ready-to-show', () => {
+  const ensenar = () => {
+    if (!ventana || ventana.isDestroyed() || ventana.isVisible()) return;
     ventana.setFullScreen(true);
     ventana.show();
-  });
+  };
+  ventana.once('ready-to-show', ensenar);
+  // ⚠ Si por lo que sea "lista" no llega nunca (pasaba en algún portátil), la
+  // ventana se quedaba ESCONDIDA para siempre: el programa estaba abierto pero
+  // no se veía, y volver a abrirlo no hacía nada. Ahora, a los 4 s, sale sí o sí.
+  setTimeout(() => {
+    if (ventana && !ventana.isDestroyed() && !ventana.isVisible()) {
+      apuntar('La ventana no avisó de que estaba lista en 4 s: la enseño igualmente');
+      ensenar();
+    }
+  }, 4000);
+
+  // Apuntamos cualquier problema (para poder arreglarlo luego).
+  ventana.webContents.on('did-fail-load', (_e, codigo, motivo, url) => apuntar(`No cargó ${url}: ${codigo} ${motivo}`));
+  ventana.webContents.on('render-process-gone', (_e, info) => apuntar(`La página se cerró: ${info.reason}`));
+  ventana.on('unresponsive', () => apuntar('La ventana no responde'));
 
   ventana.loadURL(DEV ? DEV_URL : 'app://stemzo/');
 }
 
+// Si la parte gráfica se cae, lo apuntamos y la próxima vez arrancamos sin ella.
+app.on('child-process-gone', (_e, info) => {
+  apuntar(`Se cerró un proceso interno (${info.type}): ${info.reason}`);
+  if (info.type === 'GPU' && info.reason !== 'clean-exit') {
+    try {
+      fsSync.writeFileSync(MARCA_SIN_GPU, 'La tarjeta gráfica falló: arrancar sin ella');
+    } catch {
+      // nada
+    }
+  }
+});
+
 app.on('second-instance', () => {
   if (!ventana) return;
   if (ventana.isMinimized()) ventana.restore();
+  if (!ventana.isVisible()) ventana.show(); // si estaba escondida, que salga
   ventana.focus();
 });
 
@@ -223,6 +282,7 @@ ipcMain.handle('stemzo:musica-escribir', async (_e, rel, datos) => {
 });
 
 app.whenReady().then(() => {
+  apuntar(`Stemzo arranca (versión ${app.getVersion()}, Windows ${process.getSystemVersion()})`);
   darPermisos();
   servirApp();
   abrirVentana();
