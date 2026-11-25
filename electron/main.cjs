@@ -60,6 +60,52 @@ if (fsSync.existsSync(MARCA_SIN_GPU)) {
   apuntar('Arranco SIN tarjeta gráfica (falló otra vez)');
 }
 
+// --- MODO SEGURO (si la página se cae nada más abrir) ---------------------------------
+// En algún portátil (p. ej. con Windows de pruebas, o con programas que se "meten"
+// dentro de los demás: antivirus, potenciadores de sonido…) la página de Stemzo
+// se caía al instante y la ventana se quedaba en NEGRO. Chromium la cierra porque
+// no se fía de lo que se le ha metido dentro, o porque su "caja" de seguridad
+// (sandbox) no funciona en ese Windows.
+//
+// Si pasa, Stemzo apunta una marca y SE REINICIA SOLO en modo seguro:
+//   - sin la comprobación de "solo programas de confianza dentro de la página",
+//   - sin la caja de seguridad (sandbox),
+//   - y sin la tarjeta gráfica.
+// En un ordenador normal nunca entra en este modo. (Stemzo solo carga sus propios
+// archivos, nunca webs de fuera, así que quitar esas protecciones no es peligroso.)
+//
+// Para volver al modo normal: borrar el archivo "modo-seguro" de %APPDATA%\Stemzo.
+const MARCA_MODO_SEGURO = path.join(app.getPath('userData'), 'modo-seguro');
+const MODO_SEGURO = fsSync.existsSync(MARCA_MODO_SEGURO);
+if (MODO_SEGURO) {
+  app.commandLine.appendSwitch('disable-features', 'RendererCodeIntegrity');
+  app.commandLine.appendSwitch('no-sandbox');
+  app.disableHardwareAcceleration();
+  apuntar('Arranco en MODO SEGURO');
+}
+
+/** Cuándo se abrió Stemzo (los fallos en los primeros segundos son "de arranque"). */
+const ARRANQUE = Date.now();
+
+/** La página se ha caído al arrancar: pasamos a modo seguro y reiniciamos (solo una vez). */
+let reiniciando = false;
+function pasarAModoSeguro() {
+  if (reiniciando) return; // la página puede avisar dos veces: reiniciamos solo una
+  if (MODO_SEGURO) {
+    apuntar('Se ha caído también en modo seguro: no reinicio otra vez');
+    return;
+  }
+  try {
+    fsSync.writeFileSync(MARCA_MODO_SEGURO, 'La página se caía al abrir: arrancar en modo seguro');
+  } catch {
+    return;
+  }
+  apuntar('La página se cae al abrir → reinicio Stemzo en MODO SEGURO');
+  reiniciando = true;
+  app.relaunch();
+  app.exit(0);
+}
+
 // Solo UN Stemzo abierto a la vez: si lo abres otra vez, se enseña el que ya hay.
 if (!app.requestSingleInstanceLock()) {
   apuntar('Ya había un Stemzo abierto: le pido que se enseñe y yo me cierro');
@@ -114,7 +160,7 @@ function abrirVentana() {
       backgroundThrottling: false,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: !MODO_SEGURO, // en modo seguro, sin la "caja" (ver MODO SEGURO arriba)
     },
   });
 
@@ -164,11 +210,15 @@ function abrirVentana() {
 
   // Apuntamos cualquier problema (para poder arreglarlo luego).
   ventana.webContents.on('did-fail-load', (_e, codigo, motivo, url) => apuntar(`No cargó ${url}: ${codigo} ${motivo}`));
-  ventana.webContents.on('render-process-gone', (_e, info) => apuntar(`La página se cerró: ${info.reason}`));
+  ventana.webContents.on('render-process-gone', (_e, info) => {
+    apuntar(`La página se cerró: ${info.reason} (código ${info.exitCode})`);
+    // Si se cae en los primeros 20 s de abrir Stemzo, es el problema de arranque: modo seguro.
+    const alArrancar = Date.now() - ARRANQUE < 20000;
+    if (alArrancar && info.reason !== 'clean-exit' && !DEV) pasarAModoSeguro();
+  });
   ventana.on('unresponsive', () => apuntar('La ventana no responde'));
 
-  ventana.loadURL(DEV ? DEV_URL : 'app://stemzo/');
-}
+  ventana.loadURL(DEV ? DEV_URL : 'app://stemzo/');}
 
 // Si la parte gráfica se cae, lo apuntamos y la próxima vez arrancamos sin ella.
 app.on('child-process-gone', (_e, info) => {
