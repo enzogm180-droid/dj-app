@@ -94,7 +94,17 @@ function pickDevice(): void {
   const inputs = [...access.inputs.values()].filter((i) => i.state === 'connected');
   const known = inputs.find((i) => CONTROLLER_MAPS.some((m) => m.match.test(i.name ?? '')));
   const next = known ?? inputs[0] ?? null;
-  if (next === input) return;
+  if (next === input) {
+    // Misma controladora. Pero al volver a enchufarla, Windows a veces avisa
+    // primero de la ENTRADA (botones) y un momento después de la SALIDA (luces):
+    // si la salida acaba de aparecer, la cogemos y le ponemos las luces al día.
+    const out = input ? ([...access.outputs.values()].find((o) => o.name === input!.name && o.state === 'connected') ?? null) : null;
+    if (out !== output) {
+      output = out;
+      for (const [id, on] of currentLights()) sendLight(id, on);
+    }
+    return;
+  }
 
   if (input) input.onmidimessage = null;
   input = next;
@@ -107,7 +117,7 @@ function pickDevice(): void {
   buildLookup();
   input.onmidimessage = (e) => handle(e.data);
   // La salida (para las luces) suele llamarse igual que la entrada.
-  output = [...access.outputs.values()].find((o) => o.name === input!.name) ?? null;
+  output = [...access.outputs.values()].find((o) => o.name === input!.name && o.state === 'connected') ?? null;
   setStatus({
     device: input.name ?? 'Controladora',
     message: known ? `Conectada: ${input.name}` : `Conectada: ${input.name} (no la conozco: uso el mapa de la ${map.name})`,
