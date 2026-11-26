@@ -161,6 +161,10 @@ export const DDJ_FLX4: ControllerMap = {
     // Centro de la mesa (canal 6)
     { status: CC + 6, data1: 0x1f, kind: 'fader', control: 'xfader' },
     { status: CC + 6, data1: 0x40, kind: 'relative', control: 'browse' }, // rueda del navegador
+    // Botón para cambiar de efecto (SMART CFX): siguiente FX; con SHIFT, el anterior.
+    // Comprobado con la mesa: llega como 91 63. (Antes solo estaba "aprendido" en
+    // Chrome, y en el programa instalado se perdía: ahora va en el mapa de fábrica.)
+    { status: NOTE + 1, data1: 0x63, kind: 'button', control: 'cfx.next' },
     // Ruedas de volumen del centro (comprobadas con la mesa en el monitor MIDI).
     // Son de alta precisión: el número fino (+0x20: 0x28, 0x2C, 0x2D) se apunta solo.
     { status: CC + 6, data1: 0x08, kind: 'fader', control: 'master' }, // MASTER LEVEL
