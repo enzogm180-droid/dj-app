@@ -108,6 +108,7 @@ function pickDevice(): void {
 
   if (input) input.onmidimessage = null;
   input = next;
+  pending.clear(); // lo que iba para la mesa anterior ya no vale
   if (!input) {
     output = null;
     setStatus({ device: null, message: 'No hay ninguna controladora conectada' });
@@ -266,11 +267,45 @@ function handle(data: Uint8Array | null): void {
 
 function sendLight(id: string, on: boolean): void {
   if (!output) return;
-  for (const light of map.lights[id] ?? []) {
+  for (const light of map.lights[id] ?? []) queueSend([light.status, light.data1, on ? 0x7f : 0x00]);
+}
+
+// --- COLA DE MENSAJES A LA MESA (para no saturarla) -----------------------------------
+//
+// ⚠ Las mesas Pioneer de esta familia se pueden COLGAR si les llegan muchos
+// mensajes de golpe (luces tenues y no responde hasta desenchufarla). Al cambiar
+// de página de pads, por ejemplo, salían decenas de mensajes de luces a la vez.
+//
+// Ahora los mensajes esperan en una cola y salen poco a poco: como mucho
+// LIGHTS_PER_TICK cada TICK_MS (unos 400 por segundo, de sobra para las luces).
+// Y si una luz cambia varias veces antes de salir, solo se manda su último estado.
+
+const TICK_MS = 10;
+const LIGHTS_PER_TICK = 4;
+/** Mensajes pendientes, uno por luz ("tipo:número" → mensaje). */
+const pending = new Map<string, number[]>();
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function queueSend(message: number[]): void {
+  const key = `${message[0]}:${message[1]}`;
+  pending.delete(key); // así pasa al final de la cola con su valor nuevo
+  pending.set(key, message);
+  if (!flushTimer) flushTimer = setTimeout(flush, 0);
+}
+
+function flush(): void {
+  flushTimer = null;
+  let sent = 0;
+  for (const [key, message] of pending) {
+    if (sent >= LIGHTS_PER_TICK) break;
+    pending.delete(key);
+    if (!output) continue;
     try {
-      output.send([light.status, light.data1, on ? 0x7f : 0x00]);
+      output.send(message);
     } catch {
       // controladora desenchufada justo ahora: no pasa nada
     }
+    sent++;
   }
+  if (pending.size) flushTimer = setTimeout(flush, TICK_MS);
 }
