@@ -24,6 +24,7 @@ import { detectBeats } from './bpm';
 import { audioHealth } from './health';
 import { alignLines, type LyricLine } from './lyrics-align';
 import { loadHotCues, saveHotCues } from '../library/hotcue-store';
+import { loudnessOf, normalizeGain, type Loudness } from './loudness';
 import keylockUrl from './keylock-processor.ts?worker&url';
 
 /** Las 4 partes que genera el preparador. */
@@ -63,6 +64,19 @@ export type LyricsSource = 'internet' | 'ia';
 /** Cuántos hot cues tiene cada plato. */
 export const HOT_CUES = 4;
 
+
+/**
+ * Una carga que ya no vale: mientras se leía, pediste OTRA canción para este
+ * plato. No es un error: simplemente gana la última que pediste.
+ */
+export class LoadCancelled extends Error {
+  constructor() {
+    super('Carga cancelada: se pidió otra canción');
+  }
+}
+
+/** Para saber si una carga sigue siendo la última que se pidió. */
+export type StillWanted = () => boolean;
 
 /** Hay que llamarlo una vez al arrancar la app, antes de crear los platos. */
 export async function setupDecks(ctx: AudioContext): Promise<void> {
@@ -138,6 +152,10 @@ export class Deck extends EventTarget {
   hotCues: (number | null)[] = new Array(HOT_CUES).fill(null);
   /** Identificador de la canción cargada (para guardar sus hot cues). */
   private trackId: string | null = null;
+  /** Sonoridad medida de la canción cargada (null = sin medir). */
+  loudness: Loudness | null = null;
+  /** Ganancia automática para igualar el volumen con las demás canciones (1 = tal cual). */
+  autoGain = 1;
 
   /** `output` = a dónde mandamos el sonido (normalmente, un canal del mixer). */
   constructor(ctx: AudioContext, output: AudioNode) {
@@ -287,17 +305,23 @@ export class Deck extends EventTarget {
   }
 
   /** Carga una canción normal (un solo archivo). `info`: datos que ya sepamos (BPM…). */
-  async load(data: ArrayBuffer, info: TrackInfo = {}): Promise<void> {
+  async load(data: ArrayBuffer, info: TrackInfo = {}, stillWanted: StillWanted = () => true): Promise<void> {
     const buffer = await this.ctx.decodeAudioData(data);
+    if (!stillWanted()) throw new LoadCancelled();
     this.setLayers([{ name: 'main', buffer }], info);
   }
 
   /** Carga una canción separada en stems (los 4 archivos a la vez). */
-  async loadStems(files: Record<StemName, ArrayBuffer>, info: TrackInfo = {}): Promise<void> {
+  async loadStems(
+    files: Record<StemName, ArrayBuffer>,
+    info: TrackInfo = {},
+    stillWanted: StillWanted = () => true,
+  ): Promise<void> {
     // Descomprimimos los 4 a la vez para que tarde menos.
     const decoded = await Promise.all(
       STEM_NAMES.map(async (name) => ({ name, buffer: await this.ctx.decodeAudioData(files[name]) })),
     );
+    if (!stillWanted()) throw new LoadCancelled();
     this.setLayers(decoded, info);
   }
 
@@ -346,6 +370,15 @@ export class Deck extends EventTarget {
         : detectBeats(drums ? [drums.buffer] : this.buffers);
     this.bpm = grid?.bpm ?? null;
     this.firstBeat = grid?.firstBeat ?? null;
+    // Mismo volumen para todas las canciones (ver loudness.ts): ganancia del plato.
+    try {
+      this.loudness = loudnessOf(this.trackId, this.buffers);
+      this.autoGain = normalizeGain(this.loudness);
+    } catch {
+      this.loudness = null;
+      this.autoGain = 1;
+    }
+    this.bus.gain.setTargetAtTime(this.autoGain, this.ctx.currentTime, 0.01);
     this.updateVocalEcho(); // el eco de la voz, al BPM de esta canción
     this.visual = analyze(this.layers);
     // Letra: la de internet si la hay (bien escrita; colocamos sus palabras sobre
@@ -415,7 +448,7 @@ export class Deck extends EventTarget {
     // Los navegadores no dejan sonar audio hasta que el usuario hace clic;
     // "resume" desbloquea el sonido tras ese primer clic. Solo esperamos si hace falta.
     if (this.ctx.state !== 'running') {
-      await this.ctx.resume();
+      await this.wakeAudio();
       if (token !== this.transportToken || this.playing || !this.loaded) return;
     }
     if (this.offset >= this.duration) this.offset = 0;
@@ -511,7 +544,7 @@ export class Deck extends EventTarget {
    */
   async playAlignedTo(master: Deck): Promise<void> {
     if (this.playing) return;
-    await this.ctx.resume();
+    if (this.ctx.state !== 'running') await this.wakeAudio();
     const now = this.ctx.currentTime;
     const when = now + 0.03; // lo antes que podemos arrancar sin cortes
     if (!master.isPlaying) return this.play();
@@ -536,6 +569,18 @@ export class Deck extends EventTarget {
     // canción lo justo para ir cuadrados.
     this.offset += (when - target) * this.rate;
     return this.play(when);
+  }
+
+  /**
+   * Despierta el audio si estaba parado, pero sin esperar más de 1 s: si la
+   * tarjeta de sonido no contesta (se ha desconectado), PLAY no se queda
+   * colgado; arranca igual y el vigilante de audio reconecta la salida.
+   */
+  private wakeAudio(): Promise<void> {
+    return Promise.race([
+      this.ctx.resume().catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+    ]);
   }
 
   /** Lo que tarda el sonido en salir por los altavoces (en segundos; el navegador lo sabe). */

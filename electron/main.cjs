@@ -14,7 +14,7 @@
  * (Es un archivo .cjs: JavaScript "de toda la vida", sin compilar, porque
  * Electron lo lee directamente.)
  */
-const { app, BrowserWindow, protocol, net, session, Menu, ipcMain } = require('electron');
+const { app, BrowserWindow, protocol, net, session, Menu, ipcMain, dialog } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -32,6 +32,11 @@ protocol.registerSchemesAsPrivileged([
 
 // El sonido puede empezar sin tener que hacer clic antes (en Chrome hace falta).
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+// Preparar el portátil para pinchar (sin suspensión, sin apagar el USB…):
+// ver electron/preparar-portatil.cjs.
+const { ajustesDeArranque, prepararPortatil, arreglarUsb } = require('./preparar-portatil.cjs');
+ajustesDeArranque();
 
 // --- REGISTRO DE PROBLEMAS -----------------------------------------------------------
 // Si Stemzo no abre en un ordenador, aquí queda apuntado qué ha pasado:
@@ -142,6 +147,36 @@ function servirApp() {
 
 let ventana = null;
 
+/**
+ * ¿Está sonando algún plato? Se lo pregunta a la página. Si la página no
+ * contesta en 1 s (colgada), decimos que no, para que siempre se pueda cerrar.
+ */
+function haySonando() {
+  if (!ventana || ventana.isDestroyed()) return Promise.resolve(false);
+  const pregunta = ventana.webContents
+    .executeJavaScript('Boolean(window.__stemzoSonando && window.__stemzoSonando())', true)
+    .catch(() => false);
+  const plazo = new Promise((resolve) => setTimeout(() => resolve(false), 1000));
+  return Promise.race([pregunta, plazo]);
+}
+
+/** Recargas recientes (para no entrar en un bucle si algo falla siempre). */
+const recargas = [];
+
+/** La página se ha caído o colgado a mitad de sesión: la volvemos a cargar. */
+function recargar(motivo) {
+  if (!ventana || ventana.isDestroyed()) return;
+  const ahora = Date.now();
+  while (recargas.length && ahora - recargas[0] > 5 * 60000) recargas.shift();
+  if (recargas.length >= 3) {
+    apuntar(`No recargo otra vez (${motivo}): ya van 3 en 5 minutos`);
+    return;
+  }
+  recargas.push(ahora);
+  apuntar(`Recargo la página: ${motivo}`);
+  ventana.webContents.reload();
+}
+
 function abrirVentana() {
   ventana = new BrowserWindow({
     title: 'Stemzo',
@@ -181,9 +216,37 @@ function abrirVentana() {
       ventana.webContents.toggleDevTools();
       event.preventDefault();
     } else if (tecla === 'f5' || (input.control && tecla === 'r')) {
-      ventana.webContents.reload();
+      // Recargar CORTA la música: si algo suena, no se recarga (un toque sin querer).
       event.preventDefault();
+      void haySonando().then((sonando) => {
+        if (sonando) apuntar('F5 / Ctrl+R ignorado: hay música sonando');
+        else ventana.webContents.reload();
+      });
     }
+  });
+
+  // ⚠ CERRAR CON MÚSICA SONANDO: la X de arriba (o Alt+F4) cerraba al instante.
+  // Ahora, si algo suena, pregunta antes (por defecto: "Seguir pinchando").
+  let cerrarYa = false;
+  ventana.on('close', (e) => {
+    if (cerrarYa) return;
+    e.preventDefault();
+    void (async () => {
+      if (await haySonando()) {
+        const { response } = await dialog.showMessageBox(ventana, {
+          type: 'warning',
+          title: 'Hay música sonando',
+          message: '¿Cerrar Stemzo? Hay música sonando y se cortará.',
+          buttons: ['Seguir pinchando', 'Cerrar Stemzo'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+        });
+        if (response !== 1) return;
+      }
+      cerrarYa = true;
+      ventana.close();
+    })();
   });
 
   // Los enlaces a otras webs no se abren dentro del programa.
@@ -192,10 +255,16 @@ function abrirVentana() {
   // Al abrirse, directamente a PANTALLA COMPLETA (sin barra de Windows ni
   // barra de tareas). Para salir: la X de arriba a la derecha, o F11 para
   // volver a una ventana normal.
+  let usbRevisado = false;
   const ensenar = () => {
     if (!ventana || ventana.isDestroyed() || ventana.isVisible()) return;
     ventana.setFullScreen(true);
     ventana.show();
+    // Con la ventana ya a la vista: ¿puede Windows apagar la mesa? (pide permiso si hace falta)
+    if (!usbRevisado) {
+      usbRevisado = true;
+      setTimeout(() => void arreglarUsb(ventana).catch((err) => apuntar(`USB: ${err.message}`)), 3000);
+    }
   };
   ventana.once('ready-to-show', ensenar);
   // ⚠ Si por lo que sea "lista" no llega nunca (pasaba en algún portátil), la
@@ -215,10 +284,23 @@ function abrirVentana() {
     // Si se cae en los primeros 20 s de abrir Stemzo, es el problema de arranque: modo seguro.
     const alArrancar = Date.now() - ARRANQUE < 20000;
     if (alArrancar && info.reason !== 'clean-exit' && !DEV) pasarAModoSeguro();
+    else if (info.reason !== 'clean-exit') recargar('la página se cayó');
   });
-  ventana.on('unresponsive', () => apuntar('La ventana no responde'));
+  // ⚠ Si la página se queda COLGADA (no responde) más de 15 s seguidos, la
+  // recargamos: mejor 3 segundos de recarga que una pantalla muerta toda la noche.
+  let colgada = null;
+  ventana.on('unresponsive', () => {
+    apuntar('La ventana no responde');
+    if (!colgada) colgada = setTimeout(() => recargar('la página llevaba 15 s sin responder'), 15000);
+  });
+  ventana.on('responsive', () => {
+    if (colgada) apuntar('La ventana vuelve a responder');
+    clearTimeout(colgada);
+    colgada = null;
+  });
 
-  ventana.loadURL(DEV ? DEV_URL : 'app://stemzo/');}
+  ventana.loadURL(DEV ? DEV_URL : 'app://stemzo/');
+}
 
 // Si la parte gráfica se cae, lo apuntamos y la próxima vez arrancamos sin ella.
 app.on('child-process-gone', (_e, info) => {
@@ -291,31 +373,66 @@ function rutaSegura(relativa) {
   return ruta;
 }
 
-ipcMain.handle('stemzo:musica-buscar', () => buscarMusica());
+// Busca la carpeta: primero en el disco de Stemzo y en D:, y si no, en todos.
+ipcMain.handle('stemzo:musica-buscar', () => buscarMusicaEnTodos());
+
+/**
+ * ⚠ Si el disco de la música (Z Slim) se desconecta y vuelve, Windows le puede
+ * poner OTRA letra (D: → E:). Antes, desde ese momento no cargaba ninguna canción
+ * hasta reiniciar Stemzo. Ahora, si falla porque la carpeta ya no está donde
+ * estaba, la volvemos a buscar y lo reintentamos una vez.
+ */
+async function conMusica(accion) {
+  try {
+    return await accion();
+  } catch (err) {
+    if (raizMusica && (await esCarpeta(raizMusica))) throw err; // la carpeta sigue ahí: es otro fallo
+    const antes = raizMusica;
+    const ahora = await buscarMusicaEnTodos();
+    apuntar(ahora ? `La carpeta de música ha cambiado de sitio: ${antes} → ${ahora}` : 'La carpeta de música no aparece (¿se ha desconectado el disco?)');
+    if (!ahora) throw err;
+    return accion();
+  }
+}
+
+/** Busca "musica separada" en TODOS los discos (C: a Z:), por si ha cambiado de letra. */
+async function buscarMusicaEnTodos() {
+  if (await buscarMusica()) return raizMusica;
+  for (const letra of 'DEFGHIJKLMNOPQRSTUVWXYZC') {
+    const ruta = path.join(`${letra}:\\`, CARPETA_MUSICA);
+    if (await esCarpeta(ruta)) {
+      raizMusica = ruta;
+      return ruta;
+    }
+  }
+  return null;
+}
 
 // Qué hay dentro de una carpeta: [{ name, kind: 'file' | 'directory' }]
-ipcMain.handle('stemzo:musica-listar', async (_e, rel) => {
+ipcMain.handle('stemzo:musica-listar', (_e, rel) => conMusica(async () => {
   const entradas = await fs.readdir(rutaSegura(rel), { withFileTypes: true });
   return entradas
     .filter((e) => e.isFile() || e.isDirectory())
     .map((e) => ({ name: e.name, kind: e.isDirectory() ? 'directory' : 'file' }));
-});
+}));
 
 // ¿Existe? → 'file', 'directory' o null
 ipcMain.handle('stemzo:musica-tipo', async (_e, rel) => {
   try {
-    const info = await fs.stat(rutaSegura(rel));
-    return info.isDirectory() ? 'directory' : info.isFile() ? 'file' : null;
+    return await conMusica(async () => {
+      const info = await fs.stat(rutaSegura(rel));
+      return info.isDirectory() ? 'directory' : info.isFile() ? 'file' : null;
+    });
   } catch {
     return null;
   }
 });
 
 // Leer un archivo entero (una canción, un stem, un .json…)
-ipcMain.handle('stemzo:musica-leer', async (_e, rel) => {
+ipcMain.handle('stemzo:musica-leer', (_e, rel) => conMusica(async () => {
   const datos = await fs.readFile(rutaSegura(rel));
   return new Uint8Array(datos.buffer, datos.byteOffset, datos.byteLength);
-});
+}));
 
 ipcMain.handle('stemzo:musica-crear-carpeta', async (_e, rel) => {
   await fs.mkdir(rutaSegura(rel), { recursive: true });
@@ -324,16 +441,17 @@ ipcMain.handle('stemzo:musica-crear-carpeta', async (_e, rel) => {
 // Escribir un archivo (tus hot cues en "_stems/mis-datos.json"). Primero en un
 // archivo aparte y luego se cambia de golpe: si se desenchufa el disco a medias,
 // el archivo viejo sigue bien.
-ipcMain.handle('stemzo:musica-escribir', async (_e, rel, datos) => {
+ipcMain.handle('stemzo:musica-escribir', (_e, rel, datos) => conMusica(async () => {
   const destino = rutaSegura(rel);
   const temporal = `${destino}.guardando`;
   await fs.writeFile(temporal, typeof datos === 'string' ? datos : Buffer.from(datos));
   await fs.rename(temporal, destino);
-});
+}));
 
 app.whenReady().then(() => {
   apuntar(`Stemzo arranca (versión ${app.getVersion()}, Windows ${process.getSystemVersion()})`);
   darPermisos();
+  prepararPortatil(apuntar);
   servirApp();
   abrirVentana();
 });

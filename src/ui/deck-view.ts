@@ -5,7 +5,8 @@
  * Es una función que sirve para cualquier plato: la llamamos una vez para
  * el A y otra para el B, cada una con su propio Deck (motor de audio).
  */
-import type { Deck, StemName } from '../audio/deck';
+import { LoadCancelled, type Deck, type StemName } from '../audio/deck';
+import { audioHealth } from '../audio/health';
 import type { Library } from '../library/library';
 import { SAMPLES, type Sampler } from '../audio/sampler';
 import { consumeShift, isShift, onShift, registerControl, setLight } from '../midi/controls';
@@ -55,11 +56,18 @@ const PADS: { stem: StemName; label: string }[] = [
   { stem: 'drums', label: 'Batería' },
 ];
 
+/**
+ * Lo que puede hacer una carga con el plato. No es el plato entero: sus
+ * load/loadStems solo se aplican si esta sigue siendo la ÚLTIMA canción que
+ * pediste (si mientras se leía pediste otra, gana la otra).
+ */
+export type DeckLoader = Pick<Deck, 'load' | 'loadStems' | 'bpm'>;
+
 /** Qué cargar en el plato: un nombre para mostrar y una función que lo carga. */
 export interface LoadRequest {
   title: string;
   artist: string;
-  load: (deck: Deck) => Promise<void>;
+  load: (deck: DeckLoader) => Promise<void>;
 }
 
 export interface DeckView {
@@ -596,12 +604,55 @@ export function createDeckView(
   deck.addEventListener('hotcues', updateHotCues);
   deck.addEventListener('loaded', updateHotCues);
 
+  // ⚠ SEGURO DE CARGA: si el plato está SONANDO, un LOAD (de la mesa o de la
+  // pantalla) no cambia la canción a la primera: avisa, y solo carga si vuelves
+  // a pulsar LOAD con la misma canción en 3 segundos. Antes, un toque sin querer
+  // al botón LOAD cortaba la canción que estaba sonando para todo el mundo.
+  let loadWarning: { title: string; until: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  /** Número de la última carga pedida (para que gane siempre la última). */
+  let loadSeq = 0;
+
+  function warnPlayingLoad(request: LoadRequest): boolean {
+    if (!deck.isPlaying) return false;
+    const now = Date.now();
+    if (loadWarning && loadWarning.title === request.title && now < loadWarning.until) {
+      clearTimeout(loadWarning.timer);
+      loadWarning = null;
+      return false; // segunda vez: ahora sí
+    }
+    if (loadWarning) clearTimeout(loadWarning.timer);
+    const shown = { title: titleEl.textContent, artist: artistEl.textContent };
+    titleEl.textContent = `⚠ El plato ${letter} está sonando`;
+    artistEl.textContent = `Pulsa LOAD otra vez para cambiarla por "${request.title}"`;
+    titleEl.classList.add('load-warning');
+    const timer = setTimeout(() => {
+      loadWarning = null;
+      titleEl.classList.remove('load-warning');
+      titleEl.textContent = shown.title;
+      artistEl.textContent = shown.artist;
+    }, 3000);
+    loadWarning = { title: request.title, until: now + 3000, timer };
+    return true;
+  }
+
   async function load(request: LoadRequest): Promise<void> {
+    if (warnPlayingLoad(request)) return;
+    titleEl.classList.remove('load-warning');
+    const token = ++loadSeq;
+    const stillWanted = () => token === loadSeq;
+    const loader: DeckLoader = {
+      load: (data, info) => deck.load(data, info, stillWanted),
+      loadStems: (files, info) => deck.loadStems(files, info, stillWanted),
+      get bpm() {
+        return deck.bpm;
+      },
+    };
     titleEl.textContent = `Cargando ${request.title}…`;
     artistEl.textContent = '';
     playBtn.disabled = true;
     try {
-      await request.load(deck);
+      await request.load(loader);
+      if (!stillWanted()) return; // mientras tanto pediste otra: la pantalla es de esa
       waveform.setVisual(deck.visual);
       titleEl.textContent = request.title;
       artistEl.textContent = request.artist;
@@ -609,8 +660,12 @@ export function createDeckView(
       for (const btn of loopButtons) btn.disabled = false;
       updateLoop();
     } catch (err) {
+      if (err instanceof LoadCancelled || !stillWanted()) return; // ganó otra canción: nada que hacer
       console.error(err);
+      audioHealth.log(`Plato ${letter}: no se pudo cargar "${request.title}" (${err})`, 'aviso');
       titleEl.textContent = 'No se pudo leer esa canción. Prueba con un MP3 o WAV.';
+      // Si había una canción cargada, sigue ahí: que se pueda seguir usando.
+      if (deck.loaded) playBtn.disabled = cueBtn.disabled = false;
     }
     updatePlayButton();
   }

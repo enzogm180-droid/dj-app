@@ -84,8 +84,35 @@ export async function connectMidi(): Promise<void> {
     }
     access.addEventListener('statechange', pickDevice); // enchufar / desenchufar
     onLight(sendLight);
+    // Por si Windows no avisa al volver a enchufar la mesa (pasa a veces): cada
+    // 2 s, si no hay mesa conectada, volvemos a mirar.
+    setInterval(() => {
+      if (!input || input.state !== 'connected') pickDevice();
+    }, 2000);
   }
   pickDevice();
+}
+
+// --- BOTONES QUE SE QUEDAN "PULSADOS" ------------------------------------------------
+//
+// Si la mesa se desconecta MIENTRAS mantienes un botón (SHIFT, CUE, tocando el
+// plato…), el "soltar" no llega nunca y la app lo creería pulsado para siempre
+// (SHIFT enganchado, el plato frenado…). Apuntamos lo que está pulsado y, si la
+// mesa se va, lo soltamos nosotros.
+const held = new Set<string>();
+
+function releaseHeld(): void {
+  for (const control of held) safely(() => pressControl(control, false));
+  held.clear();
+}
+
+/** Ejecuta un control sin que un fallo en él tumbe la lectura de la mesa. */
+function safely(action: () => void): void {
+  try {
+    action();
+  } catch (err) {
+    console.error('Error en un control de la mesa', err);
+  }
 }
 
 /** Elige la controladora: primero una que conozcamos; si no, la primera que haya. */
@@ -94,6 +121,11 @@ function pickDevice(): void {
   const inputs = [...access.inputs.values()].filter((i) => i.state === 'connected');
   const known = inputs.find((i) => CONTROLLER_MAPS.some((m) => m.match.test(i.name ?? '')));
   const next = known ?? inputs[0] ?? null;
+  if (!next && !input) {
+    const waiting = 'No hay ninguna controladora conectada: enchúfala y se conecta sola';
+    if (status.message !== waiting) setStatus({ device: null, message: waiting });
+    return;
+  }
   if (next === input) {
     // Misma controladora. Pero al volver a enchufarla, Windows a veces avisa
     // primero de la ENTRADA (botones) y un momento después de la SALIDA (luces):
@@ -107,6 +139,7 @@ function pickDevice(): void {
   }
 
   if (input) input.onmidimessage = null;
+  releaseHeld(); // la mesa de antes se ha ido: nada se queda pulsado
   input = next;
   pending.clear(); // lo que iba para la mesa anterior ya no vale
   if (!input) {
@@ -117,6 +150,16 @@ function pickDevice(): void {
   map = CONTROLLER_MAPS.find((m) => m.match.test(input!.name ?? '')) ?? DDJ_FLX4;
   buildLookup();
   input.onmidimessage = (e) => handle(e.data);
+  // Abrimos la mesa a propósito para enterarnos si NO se puede: en Windows solo
+  // UN programa a la vez puede usarla (rekordbox, Serato, otra ventana con Stemzo…).
+  const opening = input;
+  opening.open().catch(() => {
+    if (input !== opening) return;
+    setStatus({
+      device: null,
+      message: `No puedo usar ${opening.name}: la está usando otro programa (rekordbox, Serato, Chrome con Stemzo…). Ciérralo y vuelve a enchufar la mesa.`,
+    });
+  });
   // La salida (para las luces) suele llamarse igual que la entrada.
   output = [...access.outputs.values()].find((o) => o.name === input!.name && o.state === 'connected') ?? null;
   setStatus({
@@ -244,13 +287,15 @@ function handle(data: Uint8Array | null): void {
   const { binding, fine } = found;
   switch (binding.kind) {
     case 'button':
-      pressControl(binding.control, value > 0);
+      if (value > 0) held.add(binding.control);
+      else held.delete(binding.control);
+      safely(() => pressControl(binding.control, value > 0));
       break;
     case 'relative':
-      turnControl(binding.control, value < 64 ? value : value - 128);
+      safely(() => turnControl(binding.control, value < 64 ? value : value - 128));
       break;
     case 'jog':
-      turnControl(binding.control, value - 64);
+      safely(() => turnControl(binding.control, value - 64));
       break;
     case 'fader': {
       const key = `${binding.status}:${binding.data1}`;
@@ -259,7 +304,7 @@ function handle(data: Uint8Array | null): void {
       // 14 bits: grueso × 128 + fino → de 0 a 16383.
       let position = ((msb.get(key) ?? 0) * 128 + (lsb.get(key) ?? 0)) / 16383;
       if (binding.invert) position = 1 - position;
-      setControlValue(binding.control, position);
+      safely(() => setControlValue(binding.control, position));
       break;
     }
   }
