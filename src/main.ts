@@ -12,7 +12,7 @@ import './style.css';
 import { Deck, setupDecks } from './audio/deck';
 import { Mixer } from './audio/mixer';
 import { Sampler } from './audio/sampler';
-import { watchAudio } from './audio/health';
+import { audioHealth, watchAudio } from './audio/health';
 import { createAudioView } from './ui/audio-view';
 import { AudioOutputs } from './audio/outputs';
 import { createOutputsView } from './ui/outputs-view';
@@ -133,7 +133,10 @@ createMixerView(document.getElementById('mixer')!, mixer, deckA, deckB);
 // Solo mientras desarrollamos (npm run dev): deja los platos a mano en la
 // consola del navegador (window.__dj) para poder hacer pruebas y medir.
 // simulateMidi([0x90, 0x0B, 0x7F]) hace como si la controladora pulsara PLAY del plato A.
-if (import.meta.env.DEV) Object.assign(window, { __dj: { deckA, deckB, mixer, simulateMidi } });
+if (import.meta.env.DEV) Object.assign(window, { __dj: { ctx, deckA, deckB, mixer, outputs, simulateMidi } });
+
+// Para el programa: ¿suena algo? (así, cerrar o recargar sin querer pregunta antes).
+Object.assign(window, { __stemzoSonando: () => deckA.isPlaying || deckB.isPlaying });
 
 // Botón de asistencia de golpe (afecta a los dos platos).
 const assistBtn = document.getElementById('assist') as HTMLButtonElement;
@@ -151,7 +154,7 @@ const masterMeter = ctx.createAnalyser();
 mixer.tap(masterMeter);
 const reactivateAudio = () => {
   void ctx.resume();
-  void outputs.apply(); // por si la tarjeta de sonido se había desconectado
+  void outputs.reconnect('Reactivar audio'); // por si la tarjeta de sonido se había desconectado
   deckA.resetAudio();
   deckB.resetAudio();
 };
@@ -160,6 +163,7 @@ watchAudio({
   analyser: masterMeter,
   anyPlaying: () => deckA.isPlaying || deckB.isPlaying,
   rebuild: reactivateAudio,
+  reconnect: (why) => void outputs.reconnect(why),
 });
 createAudioView(document.getElementById('audio-status') as HTMLButtonElement, document.getElementById('audio-panel')!, reactivateAudio);
 // Botón "🔊 Salidas": por dónde sale la mesa (altavoces) y por dónde los auriculares.
@@ -190,8 +194,13 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.key === 'Shift') setShift('teclado', false);
 });
-// Si cambias de ventana con Mayúsculas pulsada, el "soltar" no llega: lo soltamos nosotros.
-window.addEventListener('blur', () => setShift('teclado', false));
+// Si cambias de ventana con Mayúsculas (o W / O) pulsada, el "soltar" no llega:
+// lo soltamos nosotros (si no, el CUE se quedaría sonando o SHIFT enganchado).
+window.addEventListener('blur', () => {
+  setShift('teclado', false);
+  viewA.cueUp();
+  viewB.cueUp();
+});
 
 window.addEventListener('keydown', (e) => {
   if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -209,12 +218,26 @@ window.addEventListener('keyup', (e) => {
 });
 
 // --- Bucle de pantalla: unas 60 veces por segundo actualiza los platos --------
+// ⚠ Si algo fallara al dibujar UNA vez, antes se paraba el bucle entero y la
+// pantalla se quedaba CONGELADA (aunque la música siguiera). Ahora cada parte va
+// protegida y el bucle sigue siempre; el fallo se apunta una sola vez.
+const drawErrors = new Set<string>();
+function safeDraw(name: string, draw: () => void): void {
+  try {
+    draw();
+  } catch (err) {
+    if (!drawErrors.has(name)) {
+      drawErrors.add(name);
+      audioHealth.log(`Error al dibujar ${name}: ${err}`);
+    }
+  }
+}
 function frame(): void {
-  viewA.render();
-  viewB.render();
-  laneA.draw();
-  laneB.draw();
-  updateFaderFills(); // relleno de color de los faders, hasta su tapa
-  requestAnimationFrame(frame);
+  requestAnimationFrame(frame); // lo primero: pase lo que pase, el siguiente fotograma llega
+  safeDraw('plato A', () => viewA.render());
+  safeDraw('plato B', () => viewB.render());
+  safeDraw('onda A', () => laneA.draw());
+  safeDraw('onda B', () => laneB.draw());
+  safeDraw('faders', updateFaderFills); // relleno de color de los faders, hasta su tapa
 }
 requestAnimationFrame(frame);

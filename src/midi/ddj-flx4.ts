@@ -79,6 +79,9 @@ function deck(letter: 'A' | 'B', ch: number, padCh: number): { bindings: MidiBin
     // algunos botones: SHIFT + SYNC llega como 0x5C → desincronizar.
     { status: NOTE + ch, data1: 0x3f, kind: 'button', control: 'shift' },
     btn(0x5c, 'syncOff'),
+    // En la FLX4, SHIFT + BEAT SYNC llega como 0x60 (el de cada plato por su canal:
+    // 90 60 = izquierda, 91 60 = derecha) → esa canción vuelve poco a poco a su BPM original.
+    btn(0x60, 'syncOff'),
     // SHIFT + CUE llega como 0x48 → volver al principio de la canción.
     // ⚠ Sacado de la documentación (no comprobado con la mesa todavía).
     btn(0x48, 'cueStart'),
@@ -161,6 +164,14 @@ export const DDJ_FLX4: ControllerMap = {
     // Centro de la mesa (canal 6)
     { status: CC + 6, data1: 0x1f, kind: 'fader', control: 'xfader' },
     { status: CC + 6, data1: 0x40, kind: 'relative', control: 'browse' }, // rueda del navegador
+    // Botón FX SELECT (cambiar de efecto): siguiente FX; con SHIFT, el anterior.
+    // Comprobado con la mesa: llega como 94 63, por el canal 4 como los otros
+    // botones del centro. (Antes solo estaba "aprendido" en Chrome, y en el
+    // programa instalado se perdía: ahora va en el mapa de fábrica.)
+    { status: NOTE + 4, data1: 0x63, kind: 'button', control: 'cfx.next' },
+    // Con SHIFT pulsado, FX SELECT llega como 94 64: también cambia de efecto
+    // (con SHIFT va al anterior).
+    { status: NOTE + 4, data1: 0x64, kind: 'button', control: 'cfx.next' },
     // Ruedas de volumen del centro (comprobadas con la mesa en el monitor MIDI).
     // Son de alta precisión: el número fino (+0x20: 0x28, 0x2C, 0x2D) se apunta solo.
     { status: CC + 6, data1: 0x08, kind: 'fader', control: 'master' }, // MASTER LEVEL

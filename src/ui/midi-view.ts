@@ -114,6 +114,13 @@ export function createMidiView(button: HTMLButtonElement, panel: HTMLElement): v
     while (log.children.length > MAX_LINES) log.lastElementChild!.remove();
   });
 
+  // En el PROGRAMA Stemzo (no en Chrome), la mesa se conecta sola al abrir:
+  // no hace falta pulsar "MIDI" (el permiso ya lo da el programa).
+  if (midiSupported() && 'stemzo' in window) {
+    connected = true;
+    void connectMidi();
+  }
+
   button.addEventListener('click', async () => {
     if (!connected) {
       connected = true;
