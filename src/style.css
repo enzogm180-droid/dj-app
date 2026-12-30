@@ -3329,3 +3329,37 @@ input.fader::-webkit-slider-thumb,
 .load-warning {
   color: #ffb020;
 }
+
+/* --- Salto entre rekordbox y Stemzo (botón "⇄ rekordbox") ------------------------ */
+.jump-meter {
+  width: 120px;
+  height: 8px;
+  background: var(--well);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.jump-meter i {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--ok);
+}
+
+.jump-panel .jump-beats {
+  flex: 0 0 auto;
+}
+
+.jump-go strong {
+  flex: 0 0 230px;
+  font-family: var(--font-display);
+}
+
+.jump-bpm {
+  width: 80px;
+}
+
+.jump-panel .assist {
+  margin: 0;
+}

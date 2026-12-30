@@ -119,6 +119,11 @@ export class Channel {
     this.cueSend.gain.setTargetAtTime(on ? 1 : 0, this.ctx.currentTime, 0.01);
   }
 
+  /** ¿Se oiría este canal ahora? (falso con el fader abajo, el crossfader al otro lado o el FX a tope) */
+  get audible(): boolean {
+    return this.fader.gain.value * this.xfade.gain.value * this.fxMute.gain.value > 0.05;
+  }
+
   /** Qué hace la ruedita del filtro (filtro, eco, espacio…). */
   setCfxType(type: CfxType): void {
     this.cfx.setType(type);
@@ -165,6 +170,8 @@ export class Channel {
 export class Mixer {
   readonly a: Channel;
   readonly b: Channel;
+  /** Los dos platos juntos. El SALTO a rekordbox lo baja y lo sube (ver external.ts). */
+  readonly deckBus: GainNode;
   /** Suma de los dos canales (y el sampler), ANTES del volumen master. */
   private readonly mainSum: GainNode;
   private readonly master: GainNode;
@@ -185,6 +192,8 @@ export class Mixer {
     this.mainSum = ctx.createGain();
     this.master = ctx.createGain();
     this.mainSum.connect(this.master);
+    this.deckBus = ctx.createGain();
+    this.deckBus.connect(this.mainSum);
     // Pieza aparte para la salida: outputs.ts la conecta y desconecta al cambiar
     // de salida sin tocar lo demás (p. ej. el medidor del vigilante de audio).
     this.masterOut = ctx.createGain();
@@ -208,8 +217,8 @@ export class Mixer {
     this.cueBus.connect(this.hpCue).connect(this.headphonesOut);
     this.mainSum.connect(this.hpMaster).connect(this.headphonesOut);
 
-    this.a = new Channel(ctx, this.mainSum, this.cueBus);
-    this.b = new Channel(ctx, this.mainSum, this.cueBus);
+    this.a = new Channel(ctx, this.deckBus, this.cueBus);
+    this.b = new Channel(ctx, this.deckBus, this.cueBus);
     this.setCrossfader(0.5);
     this.applyHeadphonesMix();
   }

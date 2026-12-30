@@ -14,7 +14,7 @@
  * (Es un archivo .cjs: JavaScript "de toda la vida", sin compilar, porque
  * Electron lo lee directamente.)
  */
-const { app, BrowserWindow, protocol, net, session, Menu, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, protocol, net, session, Menu, ipcMain, dialog, globalShortcut } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -37,6 +37,7 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 // ver electron/preparar-portatil.cjs.
 const { ajustesDeArranque, prepararPortatil, arreglarUsb } = require('./preparar-portatil.cjs');
 ajustesDeArranque();
+const { apuntarSilencio, olvidarSilencio, recuperarAltavoces } = require('./altavoces.cjs');
 
 // --- REGISTRO DE PROBLEMAS -----------------------------------------------------------
 // Si Stemzo no abre en un ordenador, aquí queda apuntado qué ha pasado:
@@ -123,6 +124,7 @@ const PERMISOS = new Set([
   'midiSysex',
   'media', // ver los nombres de las salidas de sonido (altavoces / cascos)
   'speaker-selection', // elegir por dónde suena cada cosa
+  'display-capture', // escuchar el sonido del PC (rekordbox, sin cable virtual)
   'fileSystem', // leer tu carpeta de música y guardar los hot cues dentro
   'clipboard-sanitized-write',
 ]);
@@ -130,6 +132,13 @@ const PERMISOS = new Set([
 function darPermisos() {
   session.defaultSession.setPermissionRequestHandler((_web, permiso, responder) => responder(PERMISOS.has(permiso)));
   session.defaultSession.setPermissionCheckHandler((_web, permiso) => PERMISOS.has(permiso));
+  // Escuchar rekordbox SIN cable virtual: le damos a Stemzo lo que suena por los
+  // altavoces de Windows y los silenciamos mientras tanto (vuelven al desconectar).
+  // El "vídeo" es la propia ventana de Stemzo: es obligatorio darlo, pero no se usa.
+  session.defaultSession.setDisplayMediaRequestHandler((peticion, responder) => {
+    apuntarSilencio();
+    responder({ video: peticion.frame, audio: 'loopbackWithMute' });
+  });
 }
 
 /** Sirve los archivos de la app compilada (carpeta "dist") en app://stemzo/… */
@@ -451,9 +460,30 @@ ipcMain.handle('stemzo:musica-escribir', (_e, rel, datos) => conMusica(async () 
 app.whenReady().then(() => {
   apuntar(`Stemzo arranca (versión ${app.getVersion()}, Windows ${process.getSystemVersion()})`);
   darPermisos();
+  recuperarAltavoces(apuntar, () => (altavocesRecuperados = true));
   prepararPortatil(apuntar);
   servirApp();
   abrirVentana();
+});
+
+// SALTO rekordbox ⇄ Stemzo: F9 vale aunque la ventana de delante sea la de rekordbox.
+// Solo mientras está conectado: el resto del tiempo, F9 es de quien la use.
+let altavocesRecuperados = false; // al arrancar, la marca de la última vez aún vale
+ipcMain.on('stemzo:salto-activo', (_evento, activo) => {
+  globalShortcut.unregister('F9');
+  if (!activo) {
+    if (altavocesRecuperados) olvidarSilencio(); // desconectado: los altavoces ya suenan
+    return;
+  }
+  const libre = globalShortcut.register('F9', () => {
+    if (ventana && !ventana.isDestroyed()) ventana.webContents.send('stemzo:saltar');
+  });
+  if (!libre) apuntar('Otro programa usa F9: para saltar, usa la J dentro de Stemzo');
+});
+
+// Cierre normal: Windows ya ha devuelto el sonido a los altavoces.
+app.on('quit', () => {
+  if (altavocesRecuperados) olvidarSilencio();
 });
 
 app.on('window-all-closed', () => app.quit());

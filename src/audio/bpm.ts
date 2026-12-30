@@ -52,6 +52,18 @@ export function detectBeats(buffers: AudioBuffer[]): BeatGrid | null {
 /** Igual que detectBeats, pero con los datos "en crudo" (útil para pruebas). */
 export function beatsFromChannels(channels: Float32Array[], length: number, sampleRate: number): BeatGrid | null {
   const { envelope, kick } = onsetEnvelope(channels, length, sampleRate);
+  return beatsFromEnvelope(envelope, kick);
+}
+
+/**
+ * Lo mismo, con las envolventes ya hechas (lo usa el salto desde rekordbox).
+ * `knownBpm`: si ya sabemos el BPM, solo buscamos dónde caen los golpes.
+ */
+export function beatsFromEnvelope(envelope: Float32Array, kick: Float32Array, knownBpm?: number): BeatGrid | null {
+  if (knownBpm) {
+    const at = bestPhase(kick, knownBpm, 0.25).phase;
+    return { bpm: knownBpm, firstBeat: at / FRAMES_PER_SECOND };
+  }
   if (envelope.length < FRAMES_PER_SECOND * 10) return null; // menos de 10 s: no fiable
 
   const coarse = coarseBpm(envelope);
@@ -126,7 +138,7 @@ function onsetEnvelope(
 }
 
 /** Restamos la media local (1 s) para que solo cuenten los picos. */
-function peaksOnly(onset: Float32Array): Float32Array {
+export function peaksOnly(onset: Float32Array): Float32Array {
   const window = FRAMES_PER_SECOND;
   const result = new Float32Array(onset.length);
   let sum = 0;

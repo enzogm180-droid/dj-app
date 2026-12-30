@@ -15,6 +15,8 @@ import { Sampler } from './audio/sampler';
 import { audioHealth, watchAudio } from './audio/health';
 import { createAudioView } from './ui/audio-view';
 import { AudioOutputs } from './audio/outputs';
+import { ExternalInput } from './audio/external';
+import { createJumpView } from './ui/jump-view';
 import { createOutputsView } from './ui/outputs-view';
 import { createDeckView, deckSettings, type DeckView } from './ui/deck-view';
 import { createLibraryView } from './ui/library-view';
@@ -34,7 +36,7 @@ finishIntroWhenDone(app); // animación de inicio: la línea invisible que crea 
  * da `window.stemzo` (ver electron/preload.cjs). Solo en el programa sale la X
  * de cerrar arriba a la derecha (en Chrome se cierra la pestaña).
  */
-const stemzoProgram = (window as Window & { stemzo?: { cerrar(): void } }).stemzo ?? null;
+const stemzoProgram = (window as Window & { stemzo?: { cerrar(): void; alSaltar?(aviso: () => void): void; saltoActivo?(activo: boolean): void } }).stemzo ?? null;
 app.innerHTML = `
   <header class="topbar">
     <h1>stem<span class="logo-rojo">zo</span></h1>
@@ -45,12 +47,14 @@ app.innerHTML = `
     <button class="assist midi-btn" id="midi" title="Conectar la controladora (y abrir/cerrar el monitor MIDI)">MIDI</button>
     <button class="assist audio-btn" id="audio-status" title="Estado del audio y registro de problemas">Audio OK</button>
     <button class="assist outputs-btn" id="outputs-btn" title="Elegir por dónde sale el sonido: altavoces y auriculares">🔊 Salidas</button>
-    <span class="hint">A: Q play · W cue — B: P play · O cue — doble clic en un control = valor inicial</span>
+    <button class="assist outputs-btn" id="jump-btn" aria-pressed="false" title="Pasar de rekordbox a Stemzo (y al revés) sin que pare la música">⇄ rekordbox</button>
+    <span class="hint">A: Q play · W cue — B: P play · O cue — J salto — doble clic en un control = valor inicial</span>
     ${stemzoProgram ? '<button class="close-app" id="close-app" title="Cerrar Stemzo" aria-label="Cerrar Stemzo">✕</button>' : ''}
   </header>
   <section id="midi-panel" aria-label="Monitor MIDI"></section>
   <section id="audio-panel" aria-label="Registro de audio"></section>
   <section id="outputs-panel" aria-label="Salidas de audio"></section>
+  <section id="jump-panel" aria-label="Salto entre rekordbox y Stemzo"></section>
   <section class="lanes" aria-label="Ondas de los dos platos">
     <div class="lane"><span class="lane-letter">A</span><canvas id="lane-a"></canvas></div>
     <div class="lane"><span class="lane-letter">B</span><canvas id="lane-b"></canvas></div>
@@ -94,6 +98,23 @@ mixer.b.beatSeconds = () => beatSeconds(deckB);
 mixer.a.nextBeatAt = () => deckA.nextBeatTime();
 mixer.b.nextBeatAt = () => deckB.nextBeatTime();
 
+// REKORDBOX: entra por un cable virtual, y el botón SALTO pasa de un programa al otro.
+let jumpDeck = deckA; // el plato con el que se entra en Stemzo (se elige en el panel)
+const external = new ExternalInput(ctx, mixer, outputs, () => {
+  // Si ya hay un plato sonando, es ese.
+  if (jumpDeck.isPlaying) return jumpDeck;
+  return deckA.isPlaying ? deckA : deckB.isPlaying ? deckB : jumpDeck;
+});
+external.anyDeckPlaying = () => deckA.isPlaying || deckB.isPlaying;
+// Al volver a rekordbox, los platos se paran cuando acaba la mezcla.
+external.addEventListener('leaving', (e) => {
+  setTimeout(() => {
+    if (external.side !== 'rekordbox' || !external.connected) return;
+    deckA.pause();
+    deckB.pause();
+  }, (e as CustomEvent<number>).detail);
+});
+
 const libraryView = createLibraryView(document.getElementById('library')!, (track, library, letter) => {
   const view = letter === 'A' ? viewA : viewB;
   view.load({
@@ -133,10 +154,10 @@ createMixerView(document.getElementById('mixer')!, mixer, deckA, deckB);
 // Solo mientras desarrollamos (npm run dev): deja los platos a mano en la
 // consola del navegador (window.__dj) para poder hacer pruebas y medir.
 // simulateMidi([0x90, 0x0B, 0x7F]) hace como si la controladora pulsara PLAY del plato A.
-if (import.meta.env.DEV) Object.assign(window, { __dj: { ctx, deckA, deckB, mixer, outputs, simulateMidi } });
+if (import.meta.env.DEV) Object.assign(window, { __dj: { ctx, deckA, deckB, mixer, outputs, external, simulateMidi } });
 
 // Para el programa: ¿suena algo? (así, cerrar o recargar sin querer pregunta antes).
-Object.assign(window, { __stemzoSonando: () => deckA.isPlaying || deckB.isPlaying });
+Object.assign(window, { __stemzoSonando: () => deckA.isPlaying || deckB.isPlaying || (external.connected && external.side === 'rekordbox') });
 
 // Botón de asistencia de golpe (afecta a los dos platos).
 const assistBtn = document.getElementById('assist') as HTMLButtonElement;
@@ -161,13 +182,27 @@ const reactivateAudio = () => {
 watchAudio({
   ctx,
   analyser: masterMeter,
-  anyPlaying: () => deckA.isPlaying || deckB.isPlaying,
+  // Mientras manda rekordbox, los platos no salen al master: ese silencio no es un fallo.
+  anyPlaying: () => external.side === 'stemzo' && (deckA.isPlaying || deckB.isPlaying),
   rebuild: reactivateAudio,
   reconnect: (why) => void outputs.reconnect(why),
 });
 createAudioView(document.getElementById('audio-status') as HTMLButtonElement, document.getElementById('audio-panel')!, reactivateAudio);
 // Botón "🔊 Salidas": por dónde sale la mesa (altavoces) y por dónde los auriculares.
 createOutputsView(document.getElementById('outputs-btn') as HTMLButtonElement, document.getElementById('outputs-panel')!, outputs);
+
+const jumpView = createJumpView(
+  document.getElementById('jump-btn') as HTMLButtonElement,
+  document.getElementById('jump-panel')!,
+  external,
+  { a: deckA, b: deckB },
+  { get: () => jumpDeck, set: (deck) => (jumpDeck = deck) },
+  !!stemzoProgram, // escuchar el PC sin cable solo se puede en el programa
+);
+// F9 salta aunque la ventana que tengas delante sea la de rekordbox (solo en el programa).
+stemzoProgram?.alSaltar?.(() => jumpView.jump());
+stemzoProgram?.saltoActivo?.(false); // por si la página se ha recargado
+external.addEventListener('connection', () => stemzoProgram?.saltoActivo?.(external.connected));
 
 // La X de arriba a la derecha (solo en el programa): cierra Stemzo.
 document.getElementById('close-app')?.addEventListener('click', () => stemzoProgram?.cerrar());
@@ -210,6 +245,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyP') viewB.toggle();
   if (e.code === 'KeyW') viewA.cueDown();
   if (e.code === 'KeyO') viewB.cueDown();
+  if (e.code === 'KeyJ' && external.connected) jumpView.jump();
 });
 
 window.addEventListener('keyup', (e) => {
@@ -238,6 +274,7 @@ function frame(): void {
   safeDraw('plato B', () => viewB.render());
   safeDraw('onda A', () => laneA.draw());
   safeDraw('onda B', () => laneB.draw());
+  safeDraw('salto', () => jumpView.render());
   safeDraw('faders', updateFaderFills); // relleno de color de los faders, hasta su tapa
 }
 requestAnimationFrame(frame);

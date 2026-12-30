@@ -161,7 +161,7 @@ export class Deck extends EventTarget {
   /** Hot cues: 8 puntos de memoria (en segundos), o null si están vacíos. */
   hotCues: (number | null)[] = new Array(HOT_CUES).fill(null);
   /** Identificador de la canción cargada (para guardar sus hot cues). */
-  private trackId: string | null = null;
+  trackId: string | null = null;
   /** Sonoridad medida de la canción cargada (null = sin medir). */
   loudness: Loudness | null = null;
   /** Ganancia automática para igualar el volumen con las demás canciones (1 = tal cual). */
@@ -862,6 +862,19 @@ export class Deck extends EventTarget {
     this.offset = this.position;
     this.stopSources();
     this.playing = false;
+  }
+
+  /** Arranca desde `position` en el instante `when` del reloj de audio (lo usa el SALTO desde rekordbox). */
+  async playFrom(position: number, when: number): Promise<void> {
+    if (this.playing) return;
+    this.offset = Math.max(0, Math.min(position, this.duration));
+    this.dropLoopIfOutside(this.offset);
+    await this.play(when);
+  }
+
+  /** Lo que tarda el sonido de este plato en salir (por el key lock), en segundos. */
+  get soundDelay(): number {
+    return this.steadyDelay;
   }
 
   async toggle(): Promise<void> {

@@ -188,6 +188,27 @@ export class AudioOutputs extends EventTarget {
     return this.reconnecting;
   }
 
+  /** La salida por defecto de Windows, por su identificador de verdad (null = no lo sabemos). */
+  async windowsOutput(): Promise<OutputDevice | null> {
+    const outs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput');
+    const def = outs.find((d) => d.deviceId === 'default');
+    const real = outs.find(
+      (d) =>
+        d.deviceId !== 'default' &&
+        d.deviceId !== 'communications' &&
+        d.groupId === def?.groupId &&
+        def.label.endsWith(d.label),
+    );
+    return real ? { id: real.deviceId, label: real.label } : null;
+  }
+
+  /** ¿Sale algo de Stemzo (altavoces o cascos) por la salida `id`, que ahora es la de Windows? */
+  usesOutput(id: string): boolean {
+    const used = [this.activeSink];
+    if (this.config.headphones === 'dispositivo') used.push(this.config.headphonesDevice);
+    return used.some((u) => u === '' || u === 'default' || u === id);
+  }
+
   /** ¿Puede el navegador elegir salida? (Chrome y Edge sí) */
   get canChooseDevice(): boolean {
     return typeof this.ctx.setSinkId === 'function';
