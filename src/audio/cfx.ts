@@ -52,6 +52,44 @@ function to(param: AudioParam, value: number, ctx: BaseAudioContext, time = 0.03
 /** De `a` a `b` según `t` (0 a 1), en escala "de oído" (exponencial). */
 const expLerp = (a: number, b: number, t: number) => a * Math.pow(b / a, t);
 
+/**
+ * GATE: las velocidades, en cortes por golpe (1 = negras … 8 = fusas). Son las
+ * habituales en un gate de DJ: 1/4, 1/8, 1/16 y 1/32 de compás.
+ */
+const GATE_RATES = { left: [1, 2, 4], right: [2, 4, 8] };
+/** Dónde cambia de velocidad la rueda: tres zonas iguales (a partir del 75 % el canal se apaga). */
+const GATE_ZONES = [0.25, 0.5];
+/** Margen en el borde entre zonas: así, si la rueda de la mesa tiembla justo ahí, no salta de una a otra. */
+const GATE_ZONE_MARGIN = 0.015;
+
+/** Qué zona de velocidad (0, 1 o 2) toca con la rueda en `a` (0 a 1), viniendo de la zona `previous`. */
+function gateZone(a: number, previous?: number): number {
+  const zone = a < GATE_ZONES[0] ? 0 : a < GATE_ZONES[1] ? 1 : 2;
+  if (previous === undefined || Math.abs(zone - previous) !== 1) return zone;
+  const border = GATE_ZONES[Math.min(zone, previous)];
+  return Math.abs(a - border) < GATE_ZONE_MARGIN ? previous : zone;
+}
+
+/** La velocidad del GATE, para enseñarla en la rueda: "1/8", "1/16"… */
+export function gateRateLabel(value: number): string {
+  const perBeat = (value > 0 ? GATE_RATES.right : GATE_RATES.left)[gateZone(Math.abs(value))];
+  return `1/${perBeat * 4}`;
+}
+
+/** GATE: lo que tarda en abrirse y en cerrarse cada trozo (en segundos). */
+const GATE_OPEN = 0.008;
+const GATE_CLOSE = 0.016;
+/** Qué parte de cada trozo suena: la mitad suena y la mitad es silencio. */
+const GATE_DUTY = 0.5;
+/** Forma de la apertura: [parte del tiempo, volumen]. Curva en "S", sin esquinas (menos chasquido). */
+const GATE_CURVE: [part: number, level: number][] = [
+  [0, 0],
+  [0.25, 0.15],
+  [0.5, 0.5],
+  [0.75, 0.85],
+  [1, 1],
+];
+
 export class ColorFx {
   readonly input: GainNode;
   readonly output: GainNode;
@@ -290,14 +328,16 @@ export class ColorFx {
   // Corta el sonido a trocitos AL RITMO de la canción: suena, silencio, suena,
   // silencio… Los cortes caen justo en los golpes (no van "a su aire").
   //
-  //  - Cuanto más giras, MÁS PROFUNDO corta (al 50 % ya es silencio total entre trozos)
-  //    y MÁS RÁPIDO va:
+  //  - El corte es SIEMPRE total: o suena entero o no suena nada. La rueda solo
+  //    cambia la VELOCIDAD (cuanto más giras, más rápido):
   //       derecha:    corcheas (2 por golpe) → semicorcheas (4) → fusas (8)
   //       izquierda:  negras (1 por golpe)   → corcheas (2)     → semicorcheas (4)
-  //  - Cada trozo se abre y se cierra en unos milisegundos (no de golpe): así
-  //    corta seco pero sin "clics".
+  //  - Mitad del trozo suena y mitad es silencio.
+  //  - Se abre en 8 milésimas de segundo (acabando justo en el golpe) y se cierra en
+  //    16, con una curva suave: corta seco pero redondo. (Con 1 y 2 milésimas chasqueaba: sonaba a interferencias.)
   //  - Si la canción no tiene BPM o no suena, va a su ritmo (sin cuadrar).
 
+  private gateZone = 0; // en qué zona de velocidad está la rueda
   private gateAnchor = 0; // para cuando no hay golpes: un punto de referencia cualquiera
 
   private scheduleGate(): void {
@@ -308,45 +348,58 @@ export class ColorFx {
     const a = Math.abs(v);
     if (this.type !== 'gate' || a === 0) {
       if (this.gateRunning) {
-        // Apagado: volvemos a dejar pasar todo, suavemente.
-        g.cancelAndHoldAtTime(now);
-        g.setTargetAtTime(1, now, 0.01);
+        // Apagado: volvemos a dejar pasar todo, enseguida y sin clic.
+        g.cancelScheduledValues(now);
+        g.setTargetAtTime(1, now, 0.003);
         this.gateRunning = false;
       }
       return;
     }
     const beat = Math.max(0.2, Math.min(2, this.getBeatSeconds()));
     // Velocidad: en tres escalones según lo girada que esté la rueda.
-    const level = a < 0.3 ? 0 : a < 0.55 ? 1 : 2;
-    const perBeat = (v > 0 ? [2, 4, 8] : [1, 2, 4])[level];
+    this.gateZone = gateZone(a, this.gateRunning ? this.gateZone : undefined);
+    const perBeat = (v > 0 ? GATE_RATES.right : GATE_RATES.left)[this.gateZone];
     const step = beat / perBeat;
-    // Profundidad: cuánto baja el volumen en el hueco (1 = silencio total).
-    const floor = 1 - Math.min(1, a * 2);
-    // Qué parte de cada trozo suena: cuanto más rápido, algo más (si no, casi no se oye).
-    const duty = perBeat >= 8 ? 0.6 : 0.5;
-    const attack = 0.003; // 3 ms para abrir
-    const release = Math.min(0.012, step * 0.2); // hasta 12 ms para cerrar
+    const duty = GATE_DUTY;
+    // (Con trozos muy cortos, bordes más cortos: si no, no quedaría silencio.)
+    const open = Math.min(GATE_OPEN, step * 0.2);
+    const close = Math.min(GATE_CLOSE, step * 0.2);
 
     // Los cortes cuadran con los golpes de la canción (si los sabemos).
     const nextBeat = this.getNextBeat();
     if (nextBeat === null && !this.gateRunning) this.gateAnchor = now;
-    const anchor = nextBeat ?? this.gateAnchor;
-    // El trozo que está sonando ahora empezó en t (≤ ahora).
-    let t = anchor - Math.ceil((anchor - now) / step) * step;
-    if (t > now) t -= step;
+    // Empezamos a abrir un pelín ANTES del golpe: cuando llega el bombo, ya está abierto
+    // del todo y pega entero (abriendo justo en el golpe, se comía el ataque).
+    const anchor = (nextBeat ?? this.gateAnchor) - open;
 
-    g.cancelAndHoldAtTime(now);
-    for (; t < now + 0.2; t += step) {
-      const off = t + step * duty;
-      if (off <= now) continue; // este trozo ya se cerró
-      if (t >= now) {
-        g.setValueAtTime(floor, t);
-        g.linearRampToValueAtTime(1, t + attack);
-      } else {
-        g.linearRampToValueAtTime(1, now + attack); // estamos dentro de un trozo abierto
+    // Rehacemos el plan desde dentro de 5 ms (lo que hay antes ya está sonando).
+    // Si ese momento cae en plena apertura o cierre, esperamos a que acabe: así
+    // nunca se queda un corte a medias.
+    // ⚠ Antes sí pasaba: el hueco se quedaba sonando a medio volumen en vez de en
+    // silencio, y el gate casi no se notaba.
+    const settle = 0.004; // lo que damos para llegar al volumen que toca
+    let from = now + 0.005;
+    let inside = (((from - anchor) % step) + step) % step; // cuánto llevamos de este trozo
+    for (const [edge, length] of [[0, open], [step * duty, close], [step, open]]) {
+      const end = edge + length + 0.0005;
+      if (inside > edge - settle && inside < end) {
+        from += end - inside;
+        inside = end;
       }
-      g.setValueAtTime(1, off);
-      g.linearRampToValueAtTime(floor, off + release);
+    }
+    if (inside >= step) inside -= step;
+    const target = inside < step * duty ? 1 : 0; // 1 = suena, 0 = silencio
+    g.cancelScheduledValues(from);
+    g.setTargetAtTime(target, from, settle / 6);
+    g.setValueAtTime(target, from + settle);
+
+    // Y desde ahí, los próximos cortes: abrir, aguantar, cerrar.
+    for (let t = from - inside; t < now + 0.2; t += step) {
+      const corners: [time: number, level: number][] = [
+        ...GATE_CURVE.map(([part, y]): [number, number] => [t + part * open, y]),
+        ...GATE_CURVE.map(([part, y]): [number, number] => [t + step * duty + part * close, 1 - y]),
+      ];
+      for (const [time, value] of corners) if (time > from + settle) g.linearRampToValueAtTime(value, time);
     }
     this.gateRunning = true;
   }

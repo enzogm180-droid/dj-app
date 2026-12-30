@@ -14,9 +14,13 @@
  *   2. Se mide la energía en trozos de 0,4 s.
  *   3. Se ignoran los silencios y las partes muy flojas (intros, cortes), para
  *      que una intro larga y suave no engañe a la medida.
+ *   4. La mitad de la nota es la media de la canción y la otra mitad, lo fuerte
+ *      que suenan sus MEJORES partes (estribillo, drop), que es lo que se pincha.
+ *      Solo con la media, una canción con estrofas flojas acababa con un
+ *      estribillo mucho más fuerte que el de las demás.
  *
- * Si hay que SUBIR una canción floja, nunca la subimos tanto que sus picos se
- * pasen del máximo (sonaría "rota"). Bajar, siempre se puede.
+ * Si hay que SUBIR una canción floja, sus picos pueden pasarse un poco del máximo
+ * (MAX_OVER_DB): esos instantes los recoge el limitador del master (mixer.ts).
  *
  * La medida tarda un poco (décimas de segundo), así que se guarda: la segunda
  * vez que cargas una canción ya se sabe al instante.
@@ -33,6 +37,10 @@ export const TARGET_LUFS = -14;
 /** Lo máximo que subimos o bajamos una canción (en dB). */
 const MAX_BOOST_DB = 8;
 const MAX_CUT_DB = 14;
+/** Al subir una canción, cuánto pueden pasarse sus picos del máximo (en dB). */
+const MAX_OVER_DB = 4;
+/** En una canción normal, las partes fuertes suenan esto por encima de la media (en dB). */
+const LOUD_PARTS_DB = 1.2;
 
 export interface Loudness {
   /** Sonoridad de la canción, en LUFS (p. ej. −8 = muy fuerte, −16 = floja). */
@@ -140,7 +148,20 @@ export function measureLoudness(buffers: AudioBuffer[]): Loudness {
   const mean = (list: number[]) => list.reduce((a, b) => a + b, 0) / list.length;
   const gate = toLufs(mean(loud)) - 10;
   const kept = loud.filter((e) => toLufs(e) > gate);
-  return { lufs: toLufs(mean(kept.length ? kept : loud)), peak };
+  const average = toLufs(mean(kept.length ? kept : loud));
+
+  // Partes fuertes: ventanas de 3 s; nos quedamos con el nivel que solo supera el
+  // 10 % más fuerte de la canción (así un golpe suelto no engaña).
+  const long: number[] = [];
+  for (let k = 0, sum = 0; k < blocks; k++) {
+    sum += energy[k] - (k >= 30 ? energy[k - 30] : 0);
+    if (k >= 29) long.push(sum / 30);
+  }
+  if (!long.length) return { lufs: average, peak }; // sonido de menos de 3 s
+  long.sort((a, b) => a - b);
+  const loudParts = toLufs(long[Math.floor(long.length * 0.9)]) - LOUD_PARTS_DB;
+  // (Si casi todo es silencio, las partes fuertes no dicen nada: solo la media.)
+  return { lufs: loudParts > average - 3 ? (average + loudParts) / 2 : average, peak };
 }
 
 /** La ganancia (multiplicador) para llevar esta canción a TARGET_LUFS. */
@@ -148,8 +169,8 @@ export function normalizeGain({ lufs, peak }: Loudness): number {
   let db = TARGET_LUFS - lufs;
   db = Math.max(-MAX_CUT_DB, Math.min(MAX_BOOST_DB, db));
   let gain = Math.pow(10, db / 20);
-  // Si la subimos, que sus picos no pasen del máximo (no "romperla").
-  if (gain > 1 && peak > 0) gain = Math.max(1, Math.min(gain, 0.99 / peak));
+  // Si la subimos, que sus picos no se pasen demasiado del máximo (no "romperla").
+  if (gain > 1 && peak > 0) gain = Math.max(1, Math.min(gain, Math.pow(10, MAX_OVER_DB / 20) / peak));
   return gain;
 }
 
@@ -157,7 +178,7 @@ export function normalizeGain({ lufs, peak }: Loudness): number {
 
 const STORAGE_KEY = 'dj-app:sonoridad';
 /** Versión de la medida: si la cambiamos, se vuelven a medir todas. */
-const VERSION = 1;
+const VERSION = 2;
 let memory: Record<string, Loudness> | null = null;
 
 function loadMemory(): Record<string, Loudness> {
