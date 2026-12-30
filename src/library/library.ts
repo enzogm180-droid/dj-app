@@ -77,6 +77,12 @@ export class Library {
   writable: boolean;
   private readonly data: UserData;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * ¿Pudimos leer bien tu archivo de hot cues al abrir? Si NO (el disco falló un
+   * momento), antes de guardar lo volvemos a leer y juntamos: si no, al guardar
+   * el primer hot cue se habría sobrescrito el archivo y perdido todos los demás.
+   */
+  private dataLoaded: boolean;
 
   /** Se llama si falla un guardado (para avisarte en pantalla). */
   onSaveError: ((err: unknown) => void) | null = null;
@@ -90,10 +96,12 @@ export class Library {
     data: UserData,
     writable: boolean,
     genres: Genre[],
+    dataLoaded: boolean,
   ) {
     this.root = root;
     this.tracks = tracks;
     this.data = data;
+    this.dataLoaded = dataLoaded;
     this.writable = writable;
     this.genres = genres;
   }
@@ -133,6 +141,15 @@ export class Library {
   private async save(): Promise<void> {
     this.saveTimer = null;
     try {
+      if (!this.dataLoaded) {
+        // Al abrir no se pudo leer tu archivo: lo intentamos ahora y juntamos lo
+        // que había con lo nuevo. Si sigue sin poderse leer, NO escribimos (se
+        // reintenta luego): mejor esperar que borrar tus hot cues.
+        const again = await readUserData(this.root);
+        if (!again.ok) throw new Error('No se puede leer mis-datos.json todavía');
+        this.data.hotCues = { ...again.data.hotCues, ...this.data.hotCues };
+        this.dataLoaded = true;
+      }
       const dir = await this.root.getDirectoryHandle(STEMS_DIRNAME, { create: true });
       const file = await dir.getFileHandle(USER_DATA_FILENAME, { create: true });
       // El navegador escribe en un archivo aparte y lo cambia de golpe al
@@ -143,13 +160,15 @@ export class Library {
     } catch (err) {
       console.error('No se pudo guardar en la carpeta', err);
       this.onSaveError?.(err);
+      // Lo reintentamos en 5 s (p. ej. si el disco se desconectó un momento).
+      if (!this.saveTimer) this.saveTimer = setTimeout(() => void this.save(), 5000);
     }
   }
 
   /** Recorre la carpeta y monta la lista de canciones. */
   static async open(root: FileSystemDirectoryHandle): Promise<Library> {
     const prepared = await readPrepared(root);
-    const data = await readUserData(root);
+    const userData = await readUserData(root);
     const writable = (await root.queryPermission({ mode: 'readwrite' })) === 'granted';
     const byPath = new Map(Object.values(prepared).map((e) => [e.file, e]));
 
@@ -168,7 +187,7 @@ export class Library {
       });
     }
     tracks.sort((a, b) => a.title.localeCompare(b.title, 'es'));
-    return new Library(root, tracks, data, writable, await readGenres(root));
+    return new Library(root, tracks, userData.data, writable, await readGenres(root), userData.ok);
   }
 
   /** Lee el archivo original de una canción. */
@@ -279,13 +298,19 @@ async function readPrepared(root: FileSystemDirectoryHandle): Promise<Record<str
   }
 }
 
-async function readUserData(root: FileSystemDirectoryHandle): Promise<UserData> {
+/**
+ * Tus datos (hot cues). `ok` = se ha leído bien, o no existe aún (es normal la
+ * primera vez). `ok: false` = existe pero NO se ha podido leer ahora mismo.
+ */
+async function readUserData(root: FileSystemDirectoryHandle): Promise<{ data: UserData; ok: boolean }> {
   try {
     const file = await getFile(root, `${STEMS_DIRNAME}/${USER_DATA_FILENAME}`);
     const parsed = JSON.parse(await file.text());
-    return { version: 1, hotCues: parsed.hotCues ?? {} };
-  } catch {
-    return { version: 1, hotCues: {} }; // aún no has guardado nada: empezamos de cero
+    return { data: { version: 1, hotCues: parsed.hotCues ?? {} }, ok: true };
+  } catch (err) {
+    // Que no exista es normal (aún no has guardado nada). Cualquier otro fallo, no.
+    const missing = err instanceof DOMException && err.name === 'NotFoundError';
+    return { data: { version: 1, hotCues: {} }, ok: missing };
   }
 }
 

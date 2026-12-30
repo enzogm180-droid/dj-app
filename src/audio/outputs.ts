@@ -44,8 +44,32 @@ const STORAGE_KEY = 'dj-app:salidas-audio';
 const DEFAULT_CONFIG: OutputConfig = { masterDevice: '', headphones: 'ninguno', headphonesDevice: '' };
 
 /** AudioContext con lo que Chrome/Edge ya traen pero TypeScript aún no conoce. */
-type SinkContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
+type SinkContext = AudioContext & { setSinkId?: (id: string | { type: 'none' }) => Promise<void> };
 type SinkAudio = HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+
+/**
+ * Lo máximo que esperamos a que Windows nos dé una salida. Con Bluetooth a veces
+ * no contesta NUNCA: sin este límite, la app se quedaba esperando para siempre.
+ */
+const SINK_TIMEOUT_MS = 4000;
+/** Marca de "sin salida" (soltada a propósito durante una reconexión). */
+const NO_SINK = '(ninguna)';
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Windows no contesta (${ms / 1000} s)`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export class AudioOutputs extends EventTarget {
   config: OutputConfig = loadConfig();
@@ -61,10 +85,107 @@ export class AudioOutputs extends EventTarget {
   private phonesStream: MediaStreamAudioDestinationNode | null = null;
   private phonesPlayer: SinkAudio | null = null;
 
+  /** Nombre de la salida por defecto de Windows la última vez que miramos. */
+  private lastDefaultLabel: string | null = null;
+  /** La salida que usa el master DE VERDAD ahora ('' = la de Windows). */
+  private activeSink = '';
+  /** Una reconexión en marcha (para no lanzar dos a la vez). */
+  private reconnecting: Promise<void> | null = null;
+
   constructor(ctx: AudioContext, mixer: Mixer) {
     super();
     this.ctx = ctx;
     this.mixer = mixer;
+    // ⚠ Si cambias de salida en Windows (enchufas unos cascos, conectas unos
+    // AirPods…) o desaparece la que usábamos, el sonido de Stemzo se podía quedar
+    // enganchado a la salida vieja y TODO se paraba. Ahora lo vigilamos y nos
+    // reenganchamos solos.
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+      // Windows avisa varias veces seguidas: esperamos a que se calme.
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => void this.checkDevices(), 800);
+    });
+    void this.defaultLabel().then((label) => (this.lastDefaultLabel = label));
+    // Chrome/Electron avisan si la tarjeta de sonido falla mientras suena.
+    ctx.addEventListener('error', () => void this.reconnect('La tarjeta de sonido ha dado un error'));
+  }
+
+  /** ¿Sigue conectada esta salida? ('' = la de Windows: siempre.) */
+  private async deviceExists(id: string): Promise<boolean> {
+    if (!id) return true;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return devices.some((d) => d.kind === 'audiooutput' && d.deviceId === id);
+    } catch {
+      return true; // si no podemos mirar, no tocamos nada
+    }
+  }
+
+  /** Nombre de la salida por defecto de Windows (p. ej. "Predeterminado - AirPods"). */
+  private async defaultLabel(): Promise<string | null> {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return devices.find((d) => d.kind === 'audiooutput' && d.deviceId === 'default')?.label ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Han cambiado las salidas de sonido del ordenador: ¿nos afecta? */
+  private async checkDevices(): Promise<void> {
+    const label = await this.defaultLabel();
+    const defaultChanged = label !== this.lastDefaultLabel;
+    this.lastDefaultLabel = label;
+    const { masterDevice, headphones, headphonesDevice } = this.config;
+    const masterThere = await this.deviceExists(masterDevice);
+    if (masterDevice && !masterThere) {
+      await this.reconnect('La salida de los altavoces se ha desconectado: paso a la de Windows');
+    } else if (masterDevice && this.activeSink !== masterDevice) {
+      await this.reconnect('Ha vuelto la salida elegida para los altavoces: vuelvo a ella');
+    } else if (this.activeSink === '' && defaultChanged) {
+      await this.reconnect(`Windows ha cambiado de salida (${label || 'ninguna'}): me reengancho`);
+    } else if (headphones === 'dispositivo' && !(await this.deviceExists(headphonesDevice))) {
+      audioHealth.log('La salida de los auriculares se ha desconectado', 'aviso');
+    }
+  }
+
+  /**
+   * RECONECTAR LA SALIDA: suelta la tarjeta de sonido y la vuelve a coger. Es lo
+   * que arregla el sonido cuando Windows nos la ha quitado (el reloj del audio se
+   * para y con él toda la app). Volver a pedir la MISMA salida no sirve (el
+   * navegador ve que es la misma y no hace nada): por eso pasamos un instante
+   * por "ninguna" y luego volvemos.
+   */
+  reconnect(why: string): Promise<void> {
+    if (this.reconnecting) return this.reconnecting;
+    this.reconnecting = (async () => {
+      audioHealth.log(why, 'aviso');
+      try {
+        if (this.canChooseDevice) {
+          try {
+            await withTimeout(this.ctx.setSinkId!({ type: 'none' }), SINK_TIMEOUT_MS);
+            this.activeSink = NO_SINK;
+          } catch {
+            // si no deja soltarla, probamos igualmente a coger la buena
+          }
+        }
+        if (this.ctx.state !== 'running') await withTimeout(this.ctx.resume(), SINK_TIMEOUT_MS).catch(() => {});
+        await this.apply(); // vuelve a coger la salida (o la de Windows si la elegida no está)
+      } catch (err) {
+        audioHealth.log(`No se pudo reconectar la salida: ${err}`, 'parado');
+      } finally {
+        this.reconnecting = null;
+      }
+      if (this.activeSink === NO_SINK) {
+        // Windows aún no nos da ninguna salida: lo reintentamos hasta que la dé.
+        audioHealth.log('Windows todavía no da salida de sonido: reintento en 3 s', 'parado');
+        setTimeout(() => void this.reconnect('Reintento conectar la salida de sonido'), 3000);
+      } else {
+        audioHealth.log('Salida de sonido reconectada', 'ok');
+      }
+    })();
+    return this.reconnecting;
   }
 
   /** ¿Puede el navegador elegir salida? (Chrome y Edge sí) */
@@ -100,16 +221,22 @@ export class AudioOutputs extends EventTarget {
   async apply(config: OutputConfig = this.config): Promise<string> {
     this.config = { ...config };
     saveConfig(this.config);
-    this.disconnectAll();
 
-    // 1. ¿Por dónde sale el master?
+    // 1. ¿Por dónde sale el master? (Primero se elige la salida y DESPUÉS se
+    // reconecta todo: así, si Windows tarda, la música no se queda sin cable.)
     if (this.canChooseDevice) {
+      const target = (await this.deviceExists(config.masterDevice)) ? config.masterDevice : '';
+      if (target !== config.masterDevice) {
+        audioHealth.log('La salida elegida para el master no está conectada: uso la de Windows', 'aviso');
+      }
       try {
-        await this.ctx.setSinkId!(config.masterDevice);
+        await withTimeout(this.ctx.setSinkId!(target), SINK_TIMEOUT_MS);
+        this.activeSink = target;
       } catch (err) {
         audioHealth.log(`No se pudo usar la salida elegida para el master: ${err}`, 'aviso');
       }
     }
+    this.disconnectAll();
     const destination = this.ctx.destination;
 
     // 2. ¿Y los cascos?
@@ -181,8 +308,10 @@ export class AudioOutputs extends EventTarget {
       this.phonesPlayer.srcObject = this.phonesStream.stream;
     }
     try {
-      if (typeof this.phonesPlayer.setSinkId === 'function') await this.phonesPlayer.setSinkId(deviceId);
-      await this.phonesPlayer.play();
+      if (typeof this.phonesPlayer.setSinkId === 'function') {
+        await withTimeout(this.phonesPlayer.setSinkId(deviceId), SINK_TIMEOUT_MS);
+      }
+      await withTimeout(this.phonesPlayer.play(), SINK_TIMEOUT_MS);
       return 'Master por su salida y cascos por la salida elegida.';
     } catch (err) {
       audioHealth.log(`No se pudo usar la salida de los cascos: ${err}`, 'aviso');

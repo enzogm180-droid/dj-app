@@ -188,7 +188,16 @@ export class Mixer {
     // Pieza aparte para la salida: outputs.ts la conecta y desconecta al cambiar
     // de salida sin tocar lo demás (p. ej. el medidor del vigilante de audio).
     this.masterOut = ctx.createGain();
-    this.master.connect(this.masterOut);
+    // LIMITADOR DE SEGURIDAD: a volumen normal no hace nada. Solo actúa si, al
+    // sumar dos canciones a tope (o con efectos), el sonido se pasara del máximo:
+    // en vez de "romperse" (distorsión digital fea), lo baja justo en ese pico.
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -1; // empieza a actuar 1 dB antes del máximo
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20; // casi un muro
+    limiter.attack.value = 0.002;
+    limiter.release.value = 0.12;
+    this.master.connect(limiter).connect(this.masterOut);
 
     // Cascos = (canales con CUE) × mezcla + (master) × (1 − mezcla), y su volumen.
     this.cueBus = ctx.createGain();

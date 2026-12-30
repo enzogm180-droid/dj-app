@@ -86,10 +86,12 @@ export interface WatchOptions {
   anyPlaying: () => boolean;
   /** Arreglo a fondo: reconstruir los key lock de los platos. */
   rebuild: () => void;
+  /** Soltar la tarjeta de sonido y volver a cogerla (cuando Windows nos la ha quitado). */
+  reconnect: (why: string) => void;
 }
 
 /** Empieza a vigilar. Se llama una vez al arrancar la app. */
-export function watchAudio({ ctx, analyser, anyPlaying, rebuild }: WatchOptions): void {
+export function watchAudio({ ctx, analyser, anyPlaying, rebuild, reconnect }: WatchOptions): void {
   const wake = (why: string) => {
     audioHealth.log(`${why} → intento reactivarlo`, 'aviso');
     ctx.resume().then(
@@ -125,13 +127,18 @@ export function watchAudio({ ctx, analyser, anyPlaying, rebuild }: WatchOptions)
     const audioTime = ctx.currentTime;
     const advanced = audioTime - lastAudioTime;
     lastAudioTime = audioTime;
-    if (ctx.state === 'running' && anyPlaying() && advanced < 0.2) {
+    // Con el audio en marcha, su reloj SIEMPRE avanza (suene algo o no). Si se
+    // para es que Windows nos ha quitado la tarjeta de sonido (p. ej. al cambiar
+    // a unos cascos Bluetooth): hay que soltarla y volver a cogerla.
+    if (ctx.state === 'running' && advanced < 0.2) {
       stuckSeconds++;
-      if (stuckSeconds === 2) wake('El reloj del audio se ha parado');
+      if (stuckSeconds === 2) reconnect('El reloj del audio se ha parado: reconecto la salida');
       if (stuckSeconds === 6) {
         audioHealth.log('El audio sigue parado: reconstruyo los key lock', 'parado');
         rebuild();
       }
+      // Y mientras siga parado, lo reintentamos cada 5 s.
+      if (stuckSeconds > 6 && stuckSeconds % 5 === 0) reconnect('El audio sigue parado: reintento reconectar');
     } else if (stuckSeconds > 0) {
       if (stuckSeconds >= 2) audioHealth.log(`El reloj del audio vuelve a andar (estuvo parado ${stuckSeconds} s)`, 'ok');
       stuckSeconds = 0;

@@ -50,6 +50,8 @@ export function createLibraryView(
   const search = el<HTMLInputElement>('search');
   const rows = el<HTMLTableSectionElement>('rows');
   const tabs = el('tabs');
+  /** La caja de la lista (la que tiene la barra para bajar). */
+  const list = root.querySelector('.library-list') as HTMLElement;
 
   const view: { library: Library | null; refresh(): void } = { library: null, refresh: () => renderRows() };
 
@@ -82,11 +84,13 @@ export function createLibraryView(
         tab.innerHTML = `<span class="genre-name"></span><span class="genre-count">${count}</span>`;
         tab.querySelector('.genre-name')!.textContent = name;
         tab.addEventListener('click', () => {
+          if (id === activeGenre) return;
+          rememberPlace(); // dónde estabas en la pestaña que dejas
           activeGenre = id;
           saveActiveGenre(id);
-          selected = 0;
           renderTabs();
           renderRows();
+          restorePlace(); // y vuelves a donde estabas en esta (o arriba si es la primera vez)
         });
         return tab;
       }),
@@ -98,6 +102,32 @@ export function createLibraryView(
   // botones LOAD cargan la canción seleccionada en su plato.
   let visibleTracks: Track[] = [];
   let selected = 0;
+  /**
+   * La canción seleccionada (la propia canción, no su número de fila): así,
+   * aunque busques o cambies de orden, la selección sigue en la MISMA canción.
+   */
+  let selectedTrack: Track | null = null;
+
+  // --- No perder el sitio en la lista --------------------------------------------
+  // Antes, al buscar una canción y borrar la búsqueda, la lista volvía al
+  // PRINCIPIO y había que bajar otra vez hasta donde estabas. Ahora apuntamos
+  // dónde estabas (en cada pestaña de género) y al dejar de buscar vuelves ahí.
+  const places = new Map<string, { scroll: number; track: Track | null }>();
+  let searching = false;
+
+  function rememberPlace(): void {
+    if (!searching) places.set(activeGenre, { scroll: list.scrollTop, track: selectedTrack });
+  }
+
+  function restorePlace(): void {
+    const place = places.get(activeGenre);
+    if (place?.track && visibleTracks.includes(place.track)) {
+      selectedTrack = place.track;
+      selected = visibleTracks.indexOf(place.track);
+      showSelection(false);
+    }
+    list.scrollTop = place?.scroll ?? 0;
+  }
 
   function showSelection(scroll: boolean): void {
     [...rows.children].forEach((tr, i) => {
@@ -111,6 +141,7 @@ export function createLibraryView(
     turn: (delta) => {
       if (!visibleTracks.length) return;
       selected = Math.min(visibleTracks.length - 1, Math.max(0, selected + delta));
+      selectedTrack = visibleTracks[selected] ?? null;
       showSelection(true);
     },
   });
@@ -209,13 +240,17 @@ export function createLibraryView(
         tr.addEventListener('click', (e) => {
           if ((e.target as HTMLElement).closest('button')) return;
           selected = visibleTracks.indexOf(track);
+          selectedTrack = track;
           showSelection(false);
         });
         return tr;
       }),
     );
     visibleTracks = visible;
-    selected = Math.min(selected, Math.max(0, visible.length - 1));
+    // La selección se queda en la misma CANCIÓN (si sigue en la lista); si no, la primera.
+    const index = selectedTrack ? visible.indexOf(selectedTrack) : -1;
+    selected = index >= 0 ? index : 0;
+    selectedTrack = visible[selected] ?? null;
     showSelection(false);
   }
 
@@ -230,14 +265,39 @@ export function createLibraryView(
     }
   });
 
-  search.addEventListener('input', renderRows);
+  search.addEventListener('input', () => {
+    const query = search.value.trim();
+    if (query && !searching) rememberPlace(); // empiezas a buscar: apuntamos dónde estabas
+    const wasSearching = searching;
+    searching = !!query;
+    renderRows();
+    if (searching) list.scrollTop = 0; // los resultados, desde arriba
+    else if (wasSearching) restorePlace(); // búsqueda borrada: vuelves a donde estabas
+  });
+  // Esc en el buscador = borrar la búsqueda (y volver a tu sitio en la lista).
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && search.value) {
+      search.value = '';
+      search.dispatchEvent(new Event('input'));
+    }
+  });
 
   // En el PROGRAMA Stemzo: abrimos sola la carpeta "musica separada" de su mismo
   // disco (sin elegirla). En Chrome, o si no la encuentra, la de la última vez.
   // Esperamos a que acabe la animación de inicio: leer la carpeta ocupa al
   // ordenador un momento y, mientras, la animación se quedaría congelada.
   void (async () => {
-    const auto = await programMusicFolder();
+    let auto = await programMusicFolder();
+    // En el programa: si el disco de la música aún no está enchufado, lo
+    // esperamos (miramos cada 3 s) y en cuanto aparece, se abre solo.
+    if (!auto && 'stemzo' in window) {
+      info.textContent = 'No encuentro la carpeta "musica separada": enchufa el disco de la música (la busco sola)…';
+      while (!auto && !view.library) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        auto = await programMusicFolder();
+      }
+      if (view.library) return; // mientras tanto la abriste a mano
+    }
     if (auto) {
       await introDone;
       try {
