@@ -69,8 +69,57 @@ export function midiSupported(): boolean {
   return 'requestMIDIAccess' in navigator;
 }
 
+// --- LA MESA LA USA REKORDBOX -------------------------------------------------------
+//
+// Con rekordbox y Stemzo abiertos a la vez, los dos harían caso a los mismos
+// botones. Con esta opción Stemzo suelta la mesa del todo (ni botones ni luces) y
+// se maneja con ratón y teclado. Se recuerda entre una vez y otra.
+
+const RELEASED_KEY = 'dj-app:mesa-la-usa-rekordbox';
+let released = loadReleased();
+
+function loadReleased(): boolean {
+  try {
+    return localStorage.getItem(RELEASED_KEY) === 'si';
+  } catch {
+    return false;
+  }
+}
+
+/** ¿Hemos dejado la mesa para rekordbox? */
+export function midiReleased(): boolean {
+  return released;
+}
+
+export async function setMidiReleased(next: boolean): Promise<void> {
+  released = next;
+  try {
+    localStorage.setItem(RELEASED_KEY, next ? 'si' : 'no');
+  } catch {
+    // sin almacenamiento: vale hasta cerrar
+  }
+  if (!next) return connectMidi();
+  const [oldInput, oldOutput] = [input, output];
+  input = output = null; // primero: así nada más entra ni sale
+  pending.clear();
+  releaseHeld();
+  cancelLearn();
+  showReleased();
+  if (oldInput) oldInput.onmidimessage = null;
+  // Cerrarlas de verdad: en algunos Windows solo un programa puede tener la mesa.
+  await Promise.allSettled([oldInput?.close(), oldOutput?.close()]);
+}
+
+function showReleased(): void {
+  setStatus({ device: null, message: 'La mesa la usa rekordbox: Stemzo no le hace caso (se cambia en "⇄ rekordbox").' });
+}
+
 /** Pide permiso y empieza a escuchar. Se llama al pulsar el botón "MIDI". */
 export async function connectMidi(): Promise<void> {
+  if (released) {
+    showReleased();
+    return;
+  }
   if (!midiSupported()) {
     setStatus({ device: null, message: 'Este navegador no tiene MIDI. Usa Chrome o Edge.' });
     return;
@@ -117,7 +166,7 @@ function safely(action: () => void): void {
 
 /** Elige la controladora: primero una que conozcamos; si no, la primera que haya. */
 function pickDevice(): void {
-  if (!access) return;
+  if (!access || released) return;
   const inputs = [...access.inputs.values()].filter((i) => i.state === 'connected');
   const known = inputs.find((i) => CONTROLLER_MAPS.some((m) => m.match.test(i.name ?? '')));
   const next = known ?? inputs[0] ?? null;

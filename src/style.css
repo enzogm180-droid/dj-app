@@ -3363,3 +3363,7 @@ input.fader::-webkit-slider-thumb,
 .jump-panel .assist {
   margin: 0;
 }
+
+.jump-panel [hidden] {
+  display: none;
+}

@@ -2,12 +2,14 @@
  * Botón "⇄ rekordbox" de la barra de arriba y su panel: conectar rekordbox
  * (por el cable virtual) y dar el SALTO de un programa al otro.
  *
+ *   rekordbox suena por:  [ La mesa ▾ ]     La mesa la usa:  [ rekordbox ▾ ]
  *   Rekordbox llega por:  [ CABLE Output ▾ ]  [Conectar]   ▮▮▮▮▯▯
  *   Entrar con:  [Plato A] [Plato B]    Mezcla: [4 golpes ▾]
  *   SUENA REKORDBOX                [ SALTAR A STEMZO  (J) ]
  */
 import { PC_SOUND, type ExternalInput } from '../audio/external';
 import type { Deck } from '../audio/deck';
+import { midiReleased, setMidiReleased } from '../midi/midi';
 
 const STORAGE_KEY = 'dj-app:salto-rekordbox';
 /** Así se llaman los cables virtuales más usados. */
@@ -17,6 +19,10 @@ interface Saved {
   device: string;
   beats: number;
   volume: number;
+  /** ¿rekordbox sale directo por la mesa? (Stemzo solo lo escucha) */
+  listenOnly: boolean;
+  /** Ajuste fino, en milisegundos. */
+  adjust: number;
 }
 
 export interface JumpView {
@@ -37,6 +43,19 @@ export function createJumpView(
   panel.hidden = true;
   panel.innerHTML = `
     <div class="outputs-row">
+      <span class="outputs-label">rekordbox suena por</span>
+      <select data-el="route" aria-label="Por dónde suena rekordbox">
+        <option value="mesa">La mesa (Stemzo solo lo escucha)</option>
+        <option value="stemzo">Stemzo (rekordbox sin usar la mesa)</option>
+      </select>
+      <label>Los botones de la mesa mueven
+        <select data-el="controller">
+          <option value="stemzo">Stemzo</option>
+          <option value="rekordbox">rekordbox</option>
+        </select></label>
+    </div>
+    <p class="muted-text" data-el="route-help"></p>
+    <div class="outputs-row">
       <span class="outputs-label">rekordbox llega por</span>
       <select data-el="device" aria-label="Entrada de sonido de rekordbox"></select>
       <button class="small" data-el="connect">Conectar</button>
@@ -44,8 +63,10 @@ export function createJumpView(
     </div>
     <p class="outputs-warning" data-el="warning" hidden></p>
     <div class="outputs-row">
-      <span class="outputs-label">Volumen de rekordbox</span>
+      <span class="outputs-label" data-el="volume-label">Volumen de rekordbox</span>
       <input type="range" min="0" max="1.5" step="0.01" data-el="volume" aria-label="Volumen de rekordbox" />
+      <label data-el="adjust-row" title="Si al saltar Stemzo va por DETRÁS de rekordbox, sube el número; si va por DELANTE, bájalo. Se nota en el siguiente salto.">Ajuste fino
+        <input type="number" min="-500" max="500" step="5" class="jump-bpm" data-el="adjust" /> ms</label>
       <label>BPM que marca rekordbox
         <input type="number" min="60" max="200" step="0.01" placeholder="auto" class="jump-bpm" data-el="bpm"
           title="Si lo escribes, los golpes se cuadran mejor. Vacío = lo calcula Stemzo de oído." /></label>
@@ -75,6 +96,10 @@ export function createJumpView(
   const connect = el<HTMLButtonElement>('connect');
   const meter = el('meter');
   const warning = el('warning');
+  const route = el<HTMLSelectElement>('route');
+  const routeHelp = el('route-help');
+  const controller = el<HTMLSelectElement>('controller');
+  const adjust = el<HTMLInputElement>('adjust');
   const volume = el<HTMLInputElement>('volume');
   const bpm = el<HTMLInputElement>('bpm');
   const beats = el<HTMLSelectElement>('beats');
@@ -90,10 +115,17 @@ export function createJumpView(
   beats.value = String(saved.beats);
   volume.value = String(saved.volume);
   external.setTrim(saved.volume);
+  route.value = saved.listenOnly ? 'mesa' : 'stemzo';
+  external.listenOnly = saved.listenOnly;
+  adjust.value = String(saved.adjust);
+  external.fineAdjust = saved.adjust / 1000;
+  controller.value = midiReleased() ? 'rekordbox' : 'stemzo';
 
   const save = () => {
     saved.beats = Number(beats.value);
     saved.volume = Number(volume.value);
+    saved.listenOnly = external.listenOnly;
+    saved.adjust = Math.round(external.fineAdjust * 1000);
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
     } catch {
@@ -134,7 +166,9 @@ export function createJumpView(
     connect.disabled = !external.connected && !ok;
     device.title =
       device.value === PC_SOUND
-        ? 'En rekordbox elige los altavoces del PC. Stemzo los silencia y saca su sonido por la mesa.'
+        ? external.listenOnly
+          ? 'En rekordbox enciende PC MASTER OUT. Stemzo silencia los altavoces del PC y lo escucha por dentro.'
+          : 'En rekordbox elige los altavoces del PC. Stemzo los silencia y saca su sonido por la mesa.'
         : '';
     warning.textContent = ok
       ? ''
@@ -147,7 +181,13 @@ export function createJumpView(
     button.setAttribute('aria-pressed', String(connected));
     button.textContent = connected ? `⇄ Suena ${inStemzo ? 'Stemzo' : 'rekordbox'}` : '⇄ rekordbox';
     connect.textContent = connected ? 'Desconectar' : 'Conectar';
-    device.disabled = connected;
+    device.disabled = route.disabled = connected; // para cambiarlo, primero desconectar
+    const { listenOnly } = external;
+    volume.hidden = el('volume-label').hidden = listenOnly;
+    el('adjust-row').hidden = !listenOnly;
+    routeHelp.textContent = listenOnly
+      ? 'Conecta aquí PRIMERO y después enciende PC MASTER OUT en rekordbox: así no se oye nada por el PC. Al terminar, al revés: apágalo antes de desconectar o cerrar Stemzo.'
+      : 'rekordbox tiene que sonar por los altavoces del PC: Stemzo los silencia y saca su sonido por la mesa.';
     side.textContent = !connected ? 'rekordbox sin conectar' : `SUENA ${inStemzo ? 'STEMZO' : 'REKORDBOX'}`;
     jumpBtn.textContent = `Saltar a ${inStemzo ? 'rekordbox' : 'Stemzo'} (J)`;
     jumpBtn.disabled = !connected;
@@ -187,7 +227,7 @@ export function createJumpView(
   connect.addEventListener('click', () => {
     if (external.connected) {
       external.disconnect();
-      status.textContent = 'rekordbox desconectado.';
+      status.textContent = `rekordbox desconectado.${external.listenOnly ? ' Si PC MASTER OUT sigue encendido, ahora se oirá por el PC.' : ''}`;
       return;
     }
     saved.device = device.value;
@@ -202,6 +242,18 @@ export function createJumpView(
     );
   });
   device.addEventListener('change', checkDevice);
+  route.addEventListener('change', () => {
+    external.listenOnly = route.value === 'mesa';
+    save();
+    update();
+  });
+  controller.addEventListener('change', () => void setMidiReleased(controller.value === 'rekordbox'));
+  adjust.addEventListener('input', () => {
+    const ms = Number(adjust.value);
+    if (!Number.isFinite(ms)) return;
+    external.fineAdjust = Math.max(-500, Math.min(500, ms)) / 1000;
+    save();
+  });
   volume.addEventListener('input', () => {
     external.setTrim(Number(volume.value));
     save();
@@ -237,7 +289,7 @@ export function createJumpView(
 }
 
 function load(): Saved {
-  const base: Saved = { device: '', beats: 4, volume: 1 };
+  const base: Saved = { device: '', beats: 4, volume: 1, listenOnly: true, adjust: 0 };
   try {
     return { ...base, ...JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') };
   } catch {

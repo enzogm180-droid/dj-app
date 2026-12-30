@@ -47,7 +47,11 @@ function formatBeats(beats: number): string {
  * `assist`: asistencia de golpe. Al dar PLAY con la otra canción sonando, se
  * arranca justo en su golpe; y SYNC, además del BPM, cuadra los golpes.
  */
-export const deckSettings = { assist: true };
+export const deckSettings = {
+  assist: true,
+  /** ¿Este PLAY da el salto desde rekordbox? Si es así, lo da y devuelve true (lo pone main.ts). */
+  playJumps: (_deck: Deck): boolean => false,
+};
 
 const PADS: { stem: StemName; label: string }[] = [
   { stem: 'vocals', label: 'Voces' },
@@ -397,6 +401,8 @@ export function createDeckView(
 
   async function toggle(): Promise<void> {
     if (!deck.loaded) return;
+    // Si manda rekordbox, PLAY da el SALTO (lo decide main.ts).
+    if (deckSettings.playJumps(deck)) return;
     // Con la asistencia y la otra canción sonando, PLAY arranca justo en su golpe.
     if (!deck.isPlaying && deckSettings.assist && other.isPlaying) await deck.playAlignedTo(other);
     else await deck.toggle();

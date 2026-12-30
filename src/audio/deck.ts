@@ -433,6 +433,11 @@ export class Deck extends EventTarget {
     return this.playing;
   }
 
+  /** ¿Suena solo porque mantienes pulsado CUE? */
+  get isPreviewing(): boolean {
+    return this.previewing;
+  }
+
   get duration(): number {
     return Math.max(0, ...this.layers.map((l) => l.buffer.duration));
   }
@@ -606,7 +611,7 @@ export class Deck extends EventTarget {
   }
 
   /** Lo que tarda el sonido en salir por los altavoces (en segundos; el navegador lo sabe). */
-  private outputDelay(): number {
+  outputDelay(): number {
     const ctx = this.ctx as AudioContext & { outputLatency?: number };
     const total = (ctx.baseLatency || 0) + (ctx.outputLatency || 0);
     return Math.max(0, Math.min(0.3, total)); // por si da algo raro, como mucho 0,3 s
@@ -870,6 +875,12 @@ export class Deck extends EventTarget {
     this.offset = Math.max(0, Math.min(position, this.duration));
     this.dropLoopIfOutside(this.offset);
     await this.play(when);
+  }
+
+  /** Para el plato (también si sonaba por mantener CUE) para que el SALTO lo arranque ya cuadrado. */
+  releaseForJump(): void {
+    this.previewing = false; // al soltar CUE ya no volverá al punto CUE
+    this.pause();
   }
 
   /** Lo que tarda el sonido de este plato en salir (por el key lock), en segundos. */

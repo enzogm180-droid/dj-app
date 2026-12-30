@@ -121,6 +121,8 @@ const libraryView = createLibraryView(document.getElementById('library')!, (trac
     title: track.title,
     artist: track.artist,
     load: async (deck) => {
+      // Con rekordbox sonando, lo último que cargas es con lo que vas a entrar.
+      if (external.waiting) jumpDeck = letter === 'A' ? deckA : deckB;
       if (track.stems) {
         await deck.loadStems(await library.readStems(track), {
           id: track.stems.folder, // la huella del archivo: no cambia aunque lo renombres
@@ -157,7 +159,8 @@ createMixerView(document.getElementById('mixer')!, mixer, deckA, deckB);
 if (import.meta.env.DEV) Object.assign(window, { __dj: { ctx, deckA, deckB, mixer, outputs, external, simulateMidi } });
 
 // Para el programa: ¿suena algo? (así, cerrar o recargar sin querer pregunta antes).
-Object.assign(window, { __stemzoSonando: () => deckA.isPlaying || deckB.isPlaying || (external.connected && external.side === 'rekordbox') });
+// (Si rekordbox sale directo por la mesa, cerrar Stemzo no lo corta: no cuenta.)
+Object.assign(window, { __stemzoSonando: () => deckA.isPlaying || deckB.isPlaying || (external.waiting && !external.listenOnly) });
 
 // Botón de asistencia de golpe (afecta a los dos platos).
 const assistBtn = document.getElementById('assist') as HTMLButtonElement;
@@ -199,6 +202,14 @@ const jumpView = createJumpView(
   { get: () => jumpDeck, set: (deck) => (jumpDeck = deck) },
   !!stemzoProgram, // escuchar el PC sin cable solo se puede en el programa
 );
+// PLAY DA EL SALTO: mientras manda rekordbox, los platos no se oyen; así que PLAY
+// (botón, teclas Q y P) entra en Stemzo con ese plato, ya cuadrado.
+deckSettings.playJumps = (deck) => {
+  if (!external.waiting || (deck.isPlaying && !deck.isPreviewing)) return false;
+  jumpDeck = deck;
+  jumpView.jump();
+  return true;
+};
 // F9 salta aunque la ventana que tengas delante sea la de rekordbox (solo en el programa).
 stemzoProgram?.alSaltar?.(() => jumpView.jump());
 stemzoProgram?.saltoActivo?.(false); // por si la página se ha recargado
@@ -214,8 +225,9 @@ createMidiView(document.getElementById('midi') as HTMLButtonElement, document.ge
 const laneA = new ScrollingWave(document.getElementById('lane-a') as HTMLCanvasElement, deckA);
 const laneB = new ScrollingWave(document.getElementById('lane-b') as HTMLCanvasElement, deckB);
 // Al soltar la onda tras arrastrarla, si sonaba, PLAY otra vez (con asistencia de golpe).
-laneA.onResume = () => void viewA.toggle();
-laneB.onResume = () => void viewB.toggle();
+// (Con rekordbox mandando sigue en marcha sin oírse: mover la onda no debe dar el salto.)
+laneA.onResume = () => void (external.waiting ? deckA.play() : viewA.toggle());
+laneB.onResume = () => void (external.waiting ? deckB.play() : viewB.toggle());
 
 // --- Teclado ------------------------------------------------------------------
 //   Plato A: Q = play/pausa, W = CUE (mantener)

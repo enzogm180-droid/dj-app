@@ -5,6 +5,15 @@
  *                                                                 ├─→ master ─→ altavoces
  *   platos A y B de Stemzo ─────────────→ volumen de Stemzo ──────┘
  *
+ * QUIÉN SACA EL SONIDO DE REKORDBOX (`listenOnly`):
+ *  - LA MESA (lo normal para pinchar): rekordbox sale siempre por la mesa, igual
+ *    que Stemzo. Aquí solo lo ESCUCHAMOS, para reconocer la canción y cuadrar;
+ *    nunca lo sacamos. Para oírlo sin quitárselo a la mesa se usa el botón
+ *    "PC MASTER OUT" de rekordbox, que manda una copia a los altavoces del PC
+ *    (y Stemzo los silencia).
+ *  - STEMZO: rekordbox no usa la mesa y su sonido sale a través de Stemzo, como
+ *    en el dibujo.
+ *
  * Hay dos formas de que llegue el sonido:
  *  - SIN INSTALAR NADA (solo en el programa): rekordbox suena por los altavoces
  *    del PC, Stemzo los silencia y se queda con ese sonido. Stemzo tiene que
@@ -60,6 +69,13 @@ export class ExternalInput extends EventTarget {
   beats: HeardBeats | null = null;
   /** Dónde va la canción, si es la misma que tenemos en un plato. */
   found: FoundSong | null = null;
+  /** true = rekordbox ya suena por la mesa: solo lo escuchamos, no lo sacamos. */
+  listenOnly = true;
+  /**
+   * AJUSTE FINO (segundos), solo al escuchar: cuánto más tarde nos llega
+   * rekordbox a nosotros que a la mesa. Se corrige una vez, de oído.
+   */
+  fineAdjust = 0;
   /** Hasta cuándo dura la mezcla en marcha (reloj de audio). */
   private busyUntil = 0;
 
@@ -105,7 +121,6 @@ export class ExternalInput extends EventTarget {
     this.fade.gain.value = 0;
     this.meter = ctx.createAnalyser();
     this.trim.connect(this.fade);
-    this.trim.connect(this.meter);
     mixer.connectToMaster(this.fade);
   }
 
@@ -162,6 +177,7 @@ export class ExternalInput extends EventTarget {
     if (session !== this.session) return;
     this.source = this.ctx.createMediaStreamSource(stream);
     this.source.connect(this.trim);
+    this.source.connect(this.meter); // antes del volumen: mide lo que llega
     const recorder = new AudioWorkletNode(this.ctx, 'recorder', { numberOfInputs: 1, numberOfOutputs: 1 });
     const listener = new Worker(new URL('./listen-worker.ts', import.meta.url), { type: 'module' });
     this.listener = listener;
@@ -228,6 +244,11 @@ export class ExternalInput extends EventTarget {
     return Math.min(1, peak);
   }
 
+  /** ¿Manda rekordbox? (los platos de Stemzo no se oyen hasta saltar) */
+  get waiting(): boolean {
+    return this.connected && this.side === 'rekordbox';
+  }
+
   get busy(): boolean {
     return this.ctx.currentTime < this.busyUntil;
   }
@@ -253,7 +274,8 @@ export class ExternalInput extends EventTarget {
     // ¿Es la misma canción que la del plato con el que vamos a entrar?
     const deck = this.target();
     const trackId = deck.trackId;
-    const compare = this.side === 'rekordbox' && !deck.isPlaying && deck.loaded;
+    // (Aunque el plato esté en marcha: con rekordbox mandando no se oye, y al saltar lo recolocamos.)
+    const compare = this.side === 'rekordbox' && deck.loaded;
     const key = compare ? await this.sendSong(deck) : null;
     if (session !== this.session) return;
     const heard = await new Promise<Heard | null>((resolve) => {
@@ -312,6 +334,15 @@ export class ExternalInput extends EventTarget {
     return f && f.deck === deck && f.trackId === deck.trackId ? f : null;
   }
 
+  /**
+   * Cuánto hay que ADELANTARSE para coincidir con rekordbox en los altavoces.
+   * Si su sonido pasa por Stemzo, nada: los dos salen juntos. Si sale directo por la
+   * mesa, contamos lo que tarda Stemzo en salir, más el ajuste fino.
+   */
+  private lead(deck: Deck): number {
+    return this.listenOnly ? deck.outputDelay() + this.fineAdjust : 0;
+  }
+
   // --- EL SALTO -------------------------------------------------------------------
 
   /** Salta al otro programa mezclando durante `beats` golpes. Devuelve qué ha hecho (o por qué no puede). */
@@ -335,12 +366,13 @@ export class ExternalInput extends EventTarget {
     let soundAt = this.ctx.currentTime + LEAD + delay;
     let same = false;
     let message = 'Suena Stemzo.';
-    if (deck.isPlaying) {
-      message = 'Suena Stemzo (el plato ya estaba en marcha).';
-    } else if (found) {
+    // Si el plato ya estaba en marcha (sin oírse), lo paramos para que entre cuadrado.
+    if (deck.isPlaying) deck.releaseForJump();
+    const lead = this.lead(deck);
+    if (found) {
       same = true;
       deck.setTempo(found.rate);
-      const position = found.position + (soundAt - found.at) * found.rate;
+      const position = found.position + (soundAt + lead - found.at) * found.rate;
       if (position >= deck.duration - 1) {
         this.busyUntil = 0;
         return 'No salto: esa canción se está acabando.';
@@ -351,7 +383,8 @@ export class ExternalInput extends EventTarget {
       const tempo = heard ? this.tempoFor(deck, heard.bpm) : 1;
       if (heard && deck.bpm && Math.abs(tempo - 1) <= MAX_TEMPO_CHANGE) {
         const beat = 60 / heard.bpm;
-        soundAt = heard.beatAt + Math.ceil((soundAt - heard.beatAt) / beat) * beat; // el siguiente golpe
+        const beatAt = heard.beatAt - lead;
+        soundAt = beatAt + Math.ceil((soundAt - beatAt) / beat) * beat; // el siguiente golpe
         deck.setTempo(tempo);
         await deck.playFrom(Math.max(0, deck.nearestBeat(deck.position)), soundAt - delay);
         message = 'Suena Stemzo, cuadrado al golpe.';
@@ -365,11 +398,13 @@ export class ExternalInput extends EventTarget {
       return 'No salto: el plato no ha arrancado.';
     }
     this.crossfade('stemzo', soundAt, beats * this.beatLength(deck), same);
-    return message;
+    return this.listenOnly ? `${message} Baja rekordbox en la mesa.` : message;
   }
 
   private jumpToRekordbox(beats: number): string {
-    if (this.level() < 0.003) return 'No salto: no llega sonido de rekordbox. Dale al PLAY allí primero.';
+    if (this.level() < 0.003) {
+      return `No salto: no llega sonido de rekordbox. Dale al PLAY allí${this.listenOnly ? ' y súbelo en la mesa' : ''} primero.`;
+    }
     const start = this.ctx.currentTime + 0.05;
     const seconds = beats * this.beatLength(this.target());
     this.crossfade('rekordbox', start, seconds, false);
@@ -394,8 +429,9 @@ export class ExternalInput extends EventTarget {
     );
     const down = up.slice().reverse();
     const [rising, falling] = to === 'stemzo' ? [this.mixer.deckBus, this.fade] : [this.fade, this.mixer.deckBus];
-    rising.gain.setValueCurveAtTime(up, start, seconds);
-    falling.gain.setValueCurveAtTime(down, start, seconds);
+    // Si solo escuchamos, el volumen de rekordbox no pasa por aquí: no lo tocamos.
+    if (!this.listenOnly || rising !== this.fade) rising.gain.setValueCurveAtTime(up, start, seconds);
+    if (!this.listenOnly || falling !== this.fade) falling.gain.setValueCurveAtTime(down, start, seconds);
     this.side = to;
     this.busyUntil = start + seconds + 0.05;
     this.changed();
@@ -407,7 +443,7 @@ export class ExternalInput extends EventTarget {
     const now = this.ctx.currentTime;
     for (const [node, value] of [
       [this.mixer.deckBus, side === 'stemzo' ? 1 : 0],
-      [this.fade, side === 'stemzo' ? 0 : 1],
+      [this.fade, side === 'stemzo' || this.listenOnly ? 0 : 1],
     ] as const) {
       node.gain.cancelScheduledValues(now);
       node.gain.setTargetAtTime(value, now, 0.01);
