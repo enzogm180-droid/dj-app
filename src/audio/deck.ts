@@ -99,6 +99,16 @@ export class Deck extends EventTarget {
    * Cambia un poco con el tiempo; nos lo cuenta el propio key lock.
    */
   private keylockDelay = 0;
+  /**
+   * Retraso REAL y estable del key lock (en segundos), para el GATE.
+   *
+   * keylockDelay es una foto de cuánto sonido hay esperando, y baila entre 45 y
+   * 86 ms porque el key lock trabaja a trocitos. El retraso de verdad casi no se
+   * mueve. Si el GATE usa la foto, sus cortes saltan de sitio varias veces por
+   * segundo (sonaba a interferencias).
+   */
+  private steadyDelay = 0.106;
+  private recentDelays: number[] = [];
   /** A dónde va el sonido del plato (los efectos y el mixer). */
   private readonly output: AudioNode;
   /** Nombre del plato para el registro de audio ("A" o "B"). */
@@ -290,6 +300,7 @@ export class Deck extends EventTarget {
     node.port.onmessage = (e: MessageEvent<{ type: string; detail: string }>) => {
       if (e.data.type === 'retraso') {
         this.keylockDelay = Number(e.data.detail) / this.ctx.sampleRate;
+        this.updateSteadyDelay();
         return;
       }
       if (e.data.type === 'recorte') return; // normal al cambiar el tempo: no llenamos el registro
@@ -297,6 +308,17 @@ export class Deck extends EventTarget {
     };
     this.bus.connect(node).connect(this.output);
     this.keylock = node;
+  }
+
+  /** Media de las últimas fotos (~2 s) + lo que el key lock guarda por dentro (medido: 39 ms). */
+  private updateSteadyDelay(): void {
+    this.recentDelays.push(this.keylockDelay);
+    if (this.recentDelays.length < 24) return;
+    if (this.recentDelays.length > 24) this.recentDelays.shift();
+    const mean = this.recentDelays.reduce((a, b) => a + b, 0) / this.recentDelays.length;
+    const measured = mean + 0.039;
+    // Solo lo cambiamos si de verdad es otro: así los cortes no tiemblan.
+    if (Math.abs(measured - this.steadyDelay) > 0.01) this.steadyDelay = measured;
   }
 
   /** "Reactivar audio": rehace el key lock (por si se había quedado atascado). */
@@ -513,7 +535,7 @@ export class Deck extends EventTarget {
     const now = this.ctx.currentTime;
     const beats = (this.positionAt(now) - this.firstBeat) / this.beatLength;
     const untilNext = (Math.ceil(beats) - beats) * (this.beatLength / this.rate);
-    return now + untilNext + this.keylockDelay;
+    return now + untilNext + this.steadyDelay;
   }
 
   /** El golpe más cercano a `t` (si no hay rejilla, el propio `t`). */

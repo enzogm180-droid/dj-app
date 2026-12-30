@@ -30,7 +30,7 @@ import {
 } from '../audio/mixer';
 import { createKnob, type Knob } from './knob';
 import { isScreenShift, isShift, onShift, registerControl, setLight, setShift } from '../midi/controls';
-import { CFX_TYPES, type CfxType } from '../audio/cfx';
+import { CFX_TYPES, gateRateLabel, type CfxType } from '../audio/cfx';
 
 /** Mueve un fader de la pantalla desde fuera (controladora) como si lo movieras tú. */
 function moveSlider(input: HTMLInputElement, position: number): void {
@@ -208,7 +208,9 @@ function channelStrip(letter: string, channel: Channel, deck: Deck, mixer: Mixer
         if (Math.abs(v) >= FX_MUTE_FULL) return 'MUTE';
         const pct = `${Math.round(Math.abs(v) * 100)}%`;
         if (cfxState.type === 'filtro') return `${v < 0 ? 'LP' : 'HP'} ${pct}`;
-        return v < 0 ? `◀ ${pct}` : `${pct} ▶`;
+        // GATE: enseñamos la velocidad de los cortes (1/8, 1/16…), que es lo que cambia.
+        const text = cfxState.type === 'gate' ? gateRateLabel(v) : pct;
+        return v < 0 ? `◀ ${text}` : `${text} ▶`;
       },
       onInput: (v) => channel.setFilter(v), // a tope (a un lado u otro) también silencia el canal
   });
